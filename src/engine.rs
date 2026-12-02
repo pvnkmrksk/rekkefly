@@ -3,7 +3,7 @@ use crate::{
     frame::GrayFrame,
     output::Publisher,
     recording::{Recorder, RecordingState},
-    source::{self, AviSource, ChildControl, DemoSource, Opened},
+    source::{self, AviSource, ChildControl, DemoSource, FramePoll, Opened},
     tracker::{Measurement, Tracker},
 };
 use anyhow::{Context, Result, ensure};
@@ -38,6 +38,7 @@ pub struct State {
     pub recording_finalizations: Vec<RecordingState>,
     pub paused: bool,
     pub command_error: Option<String>,
+    pub camera_reconnect_error: Option<String>,
     /// What is being acquired, for example the camera name and mode.
     pub source: String,
     /// Why the configured camera was replaced by the sample video.
@@ -72,8 +73,8 @@ enum Command {
     LoadBackground,
     DemoBackground,
     Record(bool),
-    RecordTo(PathBuf),
-    StopRecordIf(PathBuf, String),
+    RecordTo(PathBuf, mpsc::SyncSender<Result<()>>),
+    StopRecordIf(PathBuf, String, mpsc::SyncSender<Result<()>>),
     Pause(bool),
 }
 pub struct Engine {
@@ -96,6 +97,16 @@ impl Engine {
         )
     }
     pub fn start_with(config: Config, path: PathBuf, options: StartOptions) -> Result<Self> {
+        Self::start_with_opener(config, path, options, source::open)
+    }
+    fn start_with_opener(
+        config: Config,
+        path: PathBuf,
+        options: StartOptions,
+        open_source: impl FnOnce(&Config, &std::path::Path, ChildControl) -> Result<Opened>
+        + Send
+        + 'static,
+    ) -> Result<Self> {
         config.validate()?;
         let mut config = config;
         let mut example = None;
@@ -193,6 +204,7 @@ impl Engine {
                     process,
                     limit,
                     fallback,
+                    open_source,
                 );
                 let mut shared = shared.lock().unwrap();
                 shared.finished = true;
@@ -254,9 +266,7 @@ impl Engine {
     }
     pub fn record_to(&self, directory: PathBuf) -> Result<()> {
         ensure!(directory.is_absolute(), "Recording root must be absolute");
-        self.sender
-            .send(Command::RecordTo(directory))
-            .context("Acquisition has stopped")
+        self.recording_command(|reply| Command::RecordTo(directory, reply))
     }
     pub fn stop_recording_if(&self, directory: PathBuf, request_id: String) -> Result<()> {
         ensure!(
@@ -267,9 +277,23 @@ impl Engine {
             request_id.len() == 32 && request_id.bytes().all(|byte| byte.is_ascii_hexdigit()),
             "Stop request identity must be 32 hexadecimal characters"
         );
+        self.recording_command(|reply| Command::StopRecordIf(directory, request_id, reply))
+    }
+    fn recording_command(
+        &self,
+        command: impl FnOnce(mpsc::SyncSender<Result<()>>) -> Command,
+    ) -> Result<()> {
+        let (reply, result) = mpsc::sync_channel(1);
         self.sender
-            .send(Command::StopRecordIf(directory, request_id))
-            .context("Acquisition has stopped")
+            .send(command(reply))
+            .context("Acquisition has stopped")?;
+        match result.recv_timeout(Duration::from_millis(250)) {
+            Ok(result) => result,
+            // A busy worker may still apply this request. Preserve queued
+            // semantics so MATREX VR keeps watching and can stop the take.
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("Acquisition has stopped"),
+        }
     }
     pub fn pause(&self, paused: bool) -> Result<()> {
         self.sender
@@ -323,9 +347,10 @@ fn run(
     child: ChildControl,
     limit: Option<u64>,
     fallback: bool,
+    open_source: impl FnOnce(&Config, &std::path::Path, ChildControl) -> Result<Opened>,
 ) -> Result<()> {
     let (w, h, _) = config.source.dimensions();
-    let opened = match source::open(&config, &path, child) {
+    let opened = match open_source(&config, &path, child) {
         Ok(opened) => opened,
         Err(error) if fallback && matches!(config.source, SourceConfig::Camera { .. }) => {
             let reason = format!("{error:#}");
@@ -365,6 +390,7 @@ fn run(
     };
     let mut source = opened.source;
     let sample = state.lock().unwrap().fallback.is_some();
+    let camera = !sample && matches!(config.source, SourceConfig::Camera { .. });
     state.lock().unwrap().source = opened.description;
     let mut tracker = Tracker::new(&config, w, h);
     let mut recorder = if config.recording.enabled && !sample {
@@ -382,6 +408,7 @@ fn run(
     let mut dropped = 0;
     let mut capture_bg = false;
     let mut paused = false;
+    let mut reconnecting = false;
     let mut owned_recording_root = None;
     let mut subscribers: Vec<mpsc::SyncSender<Measurement>> = Vec::new();
     {
@@ -401,6 +428,12 @@ fn run(
                         continue;
                     }
                     other => other,
+                };
+                let reply = match &command {
+                    Command::RecordTo(_, reply) | Command::StopRecordIf(_, _, reply) => {
+                        Some(reply.clone())
+                    }
+                    _ => None,
                 };
                 let result: Result<()> = match command {
                     Command::Subscribe(_) => unreachable!("handled above"),
@@ -422,9 +455,11 @@ fn run(
                         capture_bg = true;
                         Ok(())
                     }
-                    Command::RecordTo(_) | Command::Record(true) if sample => Err(anyhow::anyhow!(
-                        "Recording is off while the sample plays; connect the camera and Restart"
-                    )),
+                    Command::RecordTo(_, _) | Command::Record(true) if sample => {
+                        Err(anyhow::anyhow!(
+                            "Recording is off while the sample plays; connect the camera and Restart"
+                        ))
+                    }
                     Command::Pause(value) => {
                         if value
                             && !paused
@@ -436,7 +471,12 @@ fn run(
                         state.lock().unwrap().paused = value;
                         Ok(())
                     }
-                    Command::RecordTo(directory) => (|| {
+                    Command::RecordTo(directory, _) => (|| {
+                        if owned_recording_root.as_ref() == Some(&directory)
+                            && recorder.as_ref().is_some_and(Recorder::accepting)
+                        {
+                            return Ok(());
+                        }
                         ensure!(
                             recorder.as_ref().is_none_or(|r| !r.accepting()),
                             "A recording is already active; stop the owned take before starting another"
@@ -445,18 +485,18 @@ fn run(
                         std::fs::create_dir_all(parent).context("Create recording parent")?;
                         std::fs::create_dir(&directory)
                             .context("Recording root must be a new directory")?;
-                        if let Some(old) = recorder.take() {
-                            draining.push(old);
-                        }
                         let mut recording_config = config.clone();
                         recording_config.recording.format = crate::config::VideoFormat::Mjpeg;
                         recording_config.recording.directory =
                             directory.to_string_lossy().into_owned();
-                        recorder = Some(Recorder::start(&recording_config, &path)?);
+                        let next = Recorder::start(&recording_config, &path)?;
+                        if let Some(old) = recorder.replace(next) {
+                            draining.push(old);
+                        }
                         owned_recording_root = Some(directory);
                         Ok(())
                     })(),
-                    Command::StopRecordIf(expected, request_id) => {
+                    Command::StopRecordIf(expected, request_id, _) => {
                         if let Some(r) = &mut recorder {
                             if let Some(root) = &owned_recording_root
                                 && (root == &expected
@@ -524,9 +564,9 @@ fn run(
                 };
                 let mut s = state.lock().unwrap();
                 s.background_loaded = background.is_some();
-                match result {
+                match &result {
                     Ok(()) => {
-                        if s.fallback.is_none() {
+                        if s.fallback.is_none() && s.camera_reconnect_error.is_none() {
                             s.message = "Live".into();
                         }
                         s.error = None;
@@ -537,22 +577,87 @@ fn run(
                         s.command_error = Some(format!("{e:#}"));
                     }
                 }
+                if let Some(r) = &recorder {
+                    s.recording = r.state();
+                }
+                drop(s);
+                if let Some(reply) = reply {
+                    let _ = reply.send(result);
+                }
             }
-            if paused {
+            // Finalizers and status advance even without any incoming frames.
+            let mut index = 0;
+            while index < draining.len() {
+                if draining[index].is_finished() {
+                    let mut old = draining.swap_remove(index);
+                    if let Err(error) = old.finish() {
+                        prior_recording_error = Some(format!("{error:#}"));
+                    }
+                    let mut shared = state.lock().unwrap();
+                    if shared.recording_finalizations.len() >= 32 {
+                        shared.recording_finalizations.remove(0);
+                    }
+                    shared.recording_finalizations.push(old.state());
+                } else {
+                    index += 1;
+                }
+            }
+            if paused && !camera {
                 if let Some(r) = &recorder {
                     state.lock().unwrap().recording = r.state();
                 }
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let Some(raw) = source.next_frame(&stop)? else {
-                if !stop.load(Ordering::Relaxed) {
-                    state.lock().unwrap().message = "End of video".into();
+            let raw = match source.poll_frame(&stop)? {
+                FramePoll::Frame(frame) => frame,
+                FramePoll::Waiting(error) => {
+                    let mut s = state.lock().unwrap();
+                    if let Some(error) = error {
+                        if !reconnecting {
+                            eprintln!(
+                                "{}: camera disconnected, retrying: {error}",
+                                config.instance
+                            );
+                            if let Some(r) = &mut recorder {
+                                r.camera_disconnected();
+                            }
+                        }
+                        reconnecting = true;
+                        s.message = format!("Reconnecting camera: {error}");
+                        s.camera_reconnect_error = Some(error);
+                    }
+                    if let Some(r) = &recorder {
+                        s.recording = r.state();
+                    }
+                    continue;
                 }
-                break;
+                FramePoll::End => {
+                    if !stop.load(Ordering::Relaxed) {
+                        state.lock().unwrap().message = "End of video".into();
+                    }
+                    break;
+                }
             };
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+            if reconnecting || paused {
+                let mut s = state.lock().unwrap();
+                if reconnecting {
+                    reconnecting = false;
+                    s.camera_reconnect_error = None;
+                    eprintln!("{}: camera reconnected", config.instance);
+                    s.message = "Camera reconnected".into();
+                    last = Instant::now();
+                    fps = 0.0;
+                }
+                if paused {
+                    if let Some(r) = &recorder {
+                        s.recording = r.state();
+                    }
+                    continue;
+                }
             }
             if capture_bg {
                 match raw.save(&config.resolve(&path, &config.tracking.background_path)) {
@@ -579,22 +684,6 @@ fn run(
                 // continues while storage catches up; joining happens on exit.
                 r.request_stop();
                 state.lock().unwrap().recording = r.state();
-            }
-            let mut index = 0;
-            while index < draining.len() {
-                if draining[index].is_finished() {
-                    let mut old = draining.swap_remove(index);
-                    if let Err(error) = old.finish() {
-                        prior_recording_error = Some(format!("{error:#}"));
-                    }
-                    let mut shared = state.lock().unwrap();
-                    if shared.recording_finalizations.len() >= 32 {
-                        shared.recording_finalizations.remove(0);
-                    }
-                    shared.recording_finalizations.push(old.state());
-                } else {
-                    index += 1;
-                }
             }
             let elapsed = start.elapsed().as_nanos() as u64;
             let now = Instant::now();
@@ -714,6 +803,110 @@ pub fn control_command(
     Ok(
         serde_json::json!({"queued":command!="status","backend":"rekkefly","processId":std::process::id(),
         "frames":state.frames,"paused":state.paused,"ended":state.finished,"error":state.error,"command_error":state.command_error,
-        "source":state.source,"fallback":state.fallback,"recording":state.recording,"recording_finalizations":state.recording_finalizations}),
+        "source":state.source,"fallback":state.fallback,"camera_reconnect_error":state.camera_reconnect_error,
+        "recording":state.recording,"recording_finalizations":state.recording_finalizations}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{frame::unix_ns, source::FrameSource};
+
+    #[test]
+    fn camera_outage_preserves_take_and_accepts_owned_stop_without_frames() {
+        struct Input(mpsc::Receiver<FramePoll>);
+        impl FrameSource for Input {
+            fn next_frame(&mut self, _: &AtomicBool) -> Result<Option<GrayFrame>> {
+                unreachable!("camera input is polled")
+            }
+            fn poll_frame(&mut self, _: &AtomicBool) -> Result<FramePoll> {
+                Ok(self
+                    .0
+                    .recv_timeout(Duration::from_millis(10))
+                    .unwrap_or(FramePoll::Waiting(None)))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = Config::demo();
+        config.output.enabled = false;
+        config.output.zmq_enabled = false;
+        let (width, height, fps) = config.source.dimensions();
+        config.source = SourceConfig::Camera {
+            device: "usb:0c45:6366:M01:video:0".into(),
+            width,
+            height,
+            fps,
+        };
+        let (events, receiver) = mpsc::channel();
+        let engine = Engine::start_with_opener(
+            config,
+            temp.path().join("rig.toml"),
+            StartOptions::default(),
+            move |_, _, _| {
+                Ok(Opened {
+                    source: Box::new(Input(receiver)),
+                    description: "Test camera".into(),
+                })
+            },
+        )
+        .unwrap();
+
+        let wait = |ready: &dyn Fn(&State) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let state = engine.state();
+                assert!(!state.finished, "{:?}", state.error);
+                if ready(&state) {
+                    return state;
+                }
+                assert!(Instant::now() < deadline, "Last state: {}", state.message);
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let frame = |sequence| {
+            FramePoll::Frame(
+                GrayFrame::new(
+                    width,
+                    height,
+                    vec![128; (width * height) as usize],
+                    unix_ns(),
+                    sequence,
+                )
+                .unwrap(),
+            )
+        };
+        let root = temp.path().join("takes").join("VR1");
+        engine.record_to(root.clone()).unwrap();
+        events.send(frame(0)).unwrap();
+        wait(&|state| state.recording.accepted == 1);
+        events
+            .send(FramePoll::Waiting(Some("unplugged".into())))
+            .unwrap();
+        let disconnected = wait(&|state| state.camera_reconnect_error.is_some());
+        assert!(disconnected.recording.active);
+        assert!(disconnected.error.is_none());
+        assert_eq!(disconnected.recording.camera_disconnect_count, 1);
+
+        events.send(frame(1)).unwrap();
+        let resumed = wait(&|state| state.camera_reconnect_error.is_none());
+        assert_eq!(
+            resumed.recording.directory,
+            disconnected.recording.directory
+        );
+        events
+            .send(FramePoll::Waiting(Some("unplugged again".into())))
+            .unwrap();
+        wait(&|state| state.recording.camera_disconnect_count == 2);
+        let id = "0123456789abcdef0123456789abcdef";
+        engine.stop_recording_if(root, id.into()).unwrap();
+        let finalized = wait(&|state| state.recording.finalized);
+        assert!(finalized.camera_reconnect_error.is_some());
+        assert_eq!(finalized.recording.control_stop_id.as_deref(), Some(id));
+        assert_eq!(finalized.recording.accepted, 2);
+        assert_eq!(finalized.recording.written, 2);
+        assert_eq!(finalized.recording.camera_disconnect_count, 2);
+        engine.wait();
+    }
 }

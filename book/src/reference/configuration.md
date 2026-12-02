@@ -24,7 +24,7 @@ acquisition**. Everything else applies to the next frame.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `source.kind` | `"camera"` | `"camera"`, `"video"`, `"network"` (through FFmpeg) or `"demo"` (simulated fly) |
-| `source.device` | `"auto"` | Camera: `"auto"`, a number from `--list-cameras`, a device path, or part of the name ([choosing a camera](../guide/cameras.md#choosing-a-camera)) |
+| `source.device` | `"auto"` | Camera: `"auto"`, an exact hardware ID, a number from `--list-cameras`, a device path, or part of the name ([choosing a camera](../guide/cameras.md#choosing-a-camera)) |
 | `source.path` | | Video file (`kind = "video"`) |
 | `source.repeat` | `false` | Video: loop at the end |
 | `source.realtime` | `true` | Video: play at the recorded frame rate; `false` processes as fast as possible |

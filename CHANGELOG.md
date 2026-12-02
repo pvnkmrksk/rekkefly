@@ -7,6 +7,21 @@ change behaviour; such changes are listed under **Changed**).
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-03
+
+### Added
+
+- Bind a rig to an exact camera identity in Settings, `source.device` or
+  `--device`. Linux USB serial IDs use the same format as HejjéTrac.
+- Retry the established camera after a disconnect. The take stays open and
+  its timestamps and completion receipt preserve the capture gap.
+
+### Fixed
+
+- Acknowledge experiment recording commands after applying them when the worker
+  is ready. Allow Stop while the camera is offline and fence it to the
+  MATREX VR take. Repeated Start for the same active root reuses that take.
+
 ## [0.6.5] - 2026-11-23
 
 ### Fixed
@@ -166,7 +181,8 @@ versions were called Wingtrace.
 - Kinefly Docker-compatible ZMQ output, full UDP measurements, a multi-rig
   launcher, lossless grayscale recording, and a live plot.
 
-[Unreleased]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.2...HEAD
+[Unreleased]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.6...HEAD
+[0.6.6]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.5...v0.6.6
 [0.6.2]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/pvnkmrksk/rekkefly/compare/v0.5.1...v0.6.0

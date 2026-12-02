@@ -112,8 +112,8 @@ pub struct App {
     dirty: bool,
     status: String,
     restart_pending: bool,
-    cameras: Vec<String>,
-    camera_query: Option<mpsc::Receiver<Result<Vec<String>, String>>>,
+    cameras: Vec<crate::camera::CameraEntry>,
+    camera_query: Option<mpsc::Receiver<Result<Vec<crate::camera::CameraEntry>, String>>>,
     screenshot: Option<PathBuf>,
     screenshot_after: Duration,
     screenshot_requested: bool,
@@ -405,7 +405,9 @@ impl App {
     }
     fn toolbar(&mut self, ui: &mut egui::Ui, state: &State) {
         let running = self.engine.as_ref().is_some_and(|e| !e.is_finished());
-        let (activity, color) = if state.paused && running {
+        let (activity, color) = if state.camera_reconnect_error.is_some() && running {
+            ("Reconnecting camera", WARNING)
+        } else if state.paused && running {
             ("Paused", WARNING)
         } else if running && state.latest.is_some() {
             ("Tracking", ACCENT)
@@ -1133,24 +1135,24 @@ impl App {
             let (tx, rx) = mpsc::channel();
             self.camera_query = Some(rx);
             std::thread::spawn(move || {
-                let result = crate::source::list_cameras().map_err(|e| format!("{e:#}"));
+                let result = crate::camera::list().map_err(|e| format!("{e:#}"));
                 let _ = tx.send(result);
             });
         }
         let mut chosen = None;
         for c in &self.cameras {
             if ui
-                .small_button(c)
+                .small_button(c.to_string())
                 .on_hover_text("Use this camera (then Restart acquisition)")
                 .clicked()
             {
-                chosen = c.split(':').next().map(str::to_owned);
+                chosen = Some(c.preferred_selector());
             }
         }
-        if let Some(number) = chosen
+        if let Some(selector) = chosen
             && let SourceConfig::Camera { device, .. } = &mut self.config.source
         {
-            *device = number;
+            *device = selector;
             self.dirty = true;
         }
         ui.small("Restart to apply camera changes. Coordinates are image pixels; re-position regions if resolution changes.");

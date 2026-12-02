@@ -34,7 +34,7 @@ Options:
           Launch every enabled rig in this manifest, each as its own process
 
       --device <DEVICE>
-          Use this camera for this run: auto, a number from --list-cameras, a device path or part of the camera name. Not saved to the config
+          Use this camera for this run: auto, a number from --list-cameras, a hardware ID, device path or part of the camera name. Not saved to the config
 
       --video <FILE>
           Track this video file for this run (same as the VIDEO argument)
@@ -79,7 +79,7 @@ Options:
           Stop after this many processed frames
 
       --list-cameras
-          List cameras with the numbers to use for `device`, then exit
+          List camera numbers and available hardware IDs, then exit
 
       --demo
           Use the simulated fly instead of the camera for this run

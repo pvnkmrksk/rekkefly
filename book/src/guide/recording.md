@@ -83,14 +83,21 @@ Launch Rekkefly with an explicit `--config`, an absolute private
 directory's `endpoint.json` identifies the native PID and protocol version 1.
 Its capabilities are `native-gui-control`, `per-take-finalization`, and
 `owned-take-stop-v1`. The filesystem request and reply schema matches
-[HejjéTrac's recording mailbox](https://github.com/pvnkmrksk/hejjetrac/blob/v0.5.2/docs/recording-mailbox.md).
+[HejjéTrac's recording mailbox](https://github.com/pvnkmrksk/hejjetrak/blob/v0.5.3/docs/recording-mailbox.md).
 
-An automated `record_start` uses a fresh absolute root directory and records
-MJPEG inside its reported take directory. Wait for the first accepted frame.
+An automated `record_start` uses the fresh absolute `directory` supplied by
+the controller and records MJPEG inside its reported take directory. MATREX VR
+supplies a per-run, per-rig root such as
+`Companions/processes/takes/<run-id>/<rig-id>-<nonce>/` and archives the finalized
+take into the experiment’s media. Manual recording uses `recording.directory`.
+Wait for the first accepted frame. Repeating Start with the same active root
+reuses that take.
 Send `record_stop` with `expected_directory` set to that take directory or
 its exact launch root, plus a unique 32-hex-character `stop_request_id`.
 Completion reports the same ID as `control_stop_id`, frame counts, and the
-capture pause count. Tracking continues after the recording writers drain.
+capture pause count, and `camera_disconnect_count`. Tracking continues after
+the recording writers drain. Stop can finalize an owned take during camera
+recovery. During an outage `frames.jsonl` shows the timestamp gap.
 The stop command checks that the active recording belongs to that experiment.
 MATREX VR waits for `completion.json` with the matching stop ID, drained writers
 and equal accepted and written frame counts. The `start` and `pause` commands
@@ -99,5 +106,6 @@ control acquisition. `record_start` and `record_stop` control the video take.
 Set `--no-camera-fallback` when the experiment requires the configured camera.
 
 Run the mailbox regression with `cargo test --locked --test instances experiment_mailbox`.
-It uses the simulated input and temporary directories, so it needs no camera
-or Unity installation.
+It launches the headless binary with a simulated input and uses the same
+mailbox files and completion receipt as MATREX VR. Run the separate camera
+outage regression with `cargo test --locked --lib camera_outage`.

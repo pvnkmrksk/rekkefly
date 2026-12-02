@@ -4,6 +4,7 @@
 //! - `"auto"`: the first camera that opens (busy cameras are skipped);
 //! - a number: the camera's position in `rekkefly --list-cameras` (0 = first);
 //! - a path such as `/dev/video2` or `/dev/v4l/by-id/...` (Linux, stable);
+//! - a hardware or socket ID printed by `rekkefly --list-cameras` (exact);
 //! - any other text: a case-insensitive part of the camera name or its ID.
 //!
 //! On Linux each USB camera also creates metadata-only `/dev/video*` nodes and
@@ -17,6 +18,7 @@ pub enum Selector {
     Auto,
     Index(usize),
     Path(String),
+    Identity(String),
     Name(String),
 }
 pub fn parse(device: &str) -> Selector {
@@ -27,27 +29,45 @@ pub fn parse(device: &str) -> Selector {
         Selector::Index(n)
     } else if device.starts_with('/') {
         Selector::Path(device.to_owned())
+    } else if ["usb:", "usb-port:", "avfoundation:", "mediafoundation:"]
+        .iter()
+        .any(|prefix| device.starts_with(prefix))
+    {
+        Selector::Identity(device.to_owned())
     } else {
         Selector::Name(device.to_owned())
     }
 }
 /// A camera as shown by `--list-cameras`; `position` is what `device = "N"` means.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct CameraEntry {
     pub position: usize,
     pub name: String,
     /// Device path (Linux) or the OS's unique ID, if known.
     pub id: String,
+    pub hardware_id: Option<String>,
+    pub port_id: Option<String>,
     /// The backend's own index for this camera.
     pub backend_index: u32,
 }
 impl std::fmt::Display for CameraEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.id.is_empty() {
-            write!(f, "{}: {}", self.position, self.name)
-        } else {
-            write!(f, "{}: {} ({})", self.position, self.name, self.id)
+        write!(f, "{}: {}", self.position, self.name)?;
+        for id in std::iter::once(self.id.as_str())
+            .filter(|id| !id.is_empty())
+            .chain(self.hardware_id.as_deref())
+            .chain(self.port_id.as_deref())
+        {
+            write!(f, " ({id})")?;
         }
+        Ok(())
+    }
+}
+impl CameraEntry {
+    pub fn preferred_selector(&self) -> String {
+        self.hardware_id
+            .clone()
+            .unwrap_or_else(|| self.position.to_string())
     }
 }
 /// Which listed cameras a selector may use, in the order to try them.
@@ -76,6 +96,19 @@ pub fn candidates(selector: &Selector, cameras: &[CameraEntry]) -> Result<Vec<Ca
             ensure!(!found.is_empty(), "{path} is not a video capture camera");
             Ok(found)
         }
+        Selector::Identity(id) => {
+            let mut matching = cameras.iter().filter(|camera| {
+                camera.hardware_id.as_ref() == Some(id) || camera.port_id.as_ref() == Some(id)
+            });
+            let camera = matching
+                .next()
+                .with_context(|| format!("Required camera {id:?} is missing"))?;
+            ensure!(
+                matching.next().is_none(),
+                "Camera identity {id:?} is duplicated; select a unique serial or explicitly bind a USB socket"
+            );
+            Ok(vec![camera.clone()])
+        }
         Selector::Name(name) => {
             let lower = name.to_lowercase();
             let found: Vec<_> = cameras
@@ -87,6 +120,45 @@ pub fn candidates(selector: &Selector, cameras: &[CameraEntry]) -> Result<Vec<Ca
             Ok(found)
         }
     }
+}
+
+#[cfg(any(all(feature = "camera", target_os = "linux"), test))]
+fn usb_identity(video: &std::path::Path) -> Option<(Option<String>, Option<String>)> {
+    let path = video.canonicalize().ok()?;
+    let read = |file: &std::path::Path| std::fs::read_to_string(file).ok();
+    let index: u32 = read(&path.join("index"))?.trim().parse().ok()?;
+    let device = path.ancestors().find(|p| p.join("idVendor").is_file())?;
+    let hardware_id = (|| {
+        let vendor = read(&device.join("idVendor"))?;
+        let product = read(&device.join("idProduct"))?;
+        let serial = read(&device.join("serial"))?;
+        let (vendor, product, serial) = (vendor.trim(), product.trim(), serial.trim());
+        let valid_hex = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_hex(vendor)
+            || !valid_hex(product)
+            || serial.is_empty()
+            || serial.chars().any(|c| c.is_control() || c == '#')
+        {
+            return None;
+        }
+        Some(format!(
+            "usb:{}:{}:{serial}:video:{index}",
+            vendor.to_ascii_lowercase(),
+            product.to_ascii_lowercase()
+        ))
+    })();
+    let port_id = (|| {
+        let (_, ports) = device.file_name()?.to_str()?.split_once('-')?;
+        let root = device.ancestors().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix("usb"))
+                .is_some_and(|bus| bus.parse::<u32>().is_ok())
+        })?;
+        let controller = root.parent()?.file_name()?.to_str()?;
+        Some(format!("usb-port:{controller}:{ports}:video:{index}"))
+    })();
+    Some((hardware_id, port_id))
 }
 #[cfg(feature = "camera")]
 fn describe(cameras: &[CameraEntry]) -> String {
@@ -104,21 +176,40 @@ fn describe(cameras: &[CameraEntry]) -> String {
     }
 }
 
+#[cfg(all(feature = "camera", target_os = "linux"))]
+mod linux;
+#[cfg(all(feature = "camera", target_os = "macos"))]
+mod macos;
+#[cfg(all(feature = "camera", not(any(target_os = "linux", target_os = "macos"))))]
+mod windows;
+
 #[cfg(feature = "camera")]
 mod native {
+    #[cfg(target_os = "linux")]
+    use super::linux::Capture;
+    #[cfg(target_os = "macos")]
+    use super::macos::Capture;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    use super::windows::Capture;
     use super::*;
-    use crate::frame::{GrayFrame, unix_ns};
-    #[cfg(not(target_os = "macos"))]
-    use nokhwa::utils::Resolution;
-    use nokhwa::{
-        Camera,
-        pixel_format::RgbFormat,
-        utils::{
-            CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType,
-            frame_formats,
-        },
+    use crate::{
+        frame::{GrayFrame, unix_ns},
+        source::FramePoll,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use nokhwa::{
+        Buffer,
+        pixel_format::RgbFormat,
+        utils::{CameraFormat, FrameFormat},
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
     pub fn initialize() -> Result<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         nokhwa::nokhwa_initialize(move |granted| {
@@ -151,11 +242,18 @@ mod native {
         let mut denied = Vec::new();
         for (number, path) in nodes {
             match v4l::Device::with_path(&path).and_then(|d| d.query_caps()) {
-                Ok(caps) if caps.capabilities.contains(Flags::VIDEO_CAPTURE) => {
+                Ok(caps)
+                    if caps
+                        .capabilities
+                        .contains(Flags::VIDEO_CAPTURE | Flags::STREAMING) =>
+                {
+                    let (hardware_id, port_id) = linux_identity(number).unwrap_or_default();
                     cameras.push(CameraEntry {
                         position: cameras.len(),
                         name: caps.card,
                         id: path.to_string_lossy().into_owned(),
+                        hardware_id,
+                        port_id,
                         backend_index: number,
                     });
                 }
@@ -181,17 +279,34 @@ mod native {
             .context("Enumerate cameras")?
             .iter()
             .enumerate()
-            .map(|(position, c)| CameraEntry {
-                position,
-                name: c.human_name(),
-                id: c.misc(),
-                backend_index: match c.index() {
-                    CameraIndex::Index(i) => *i,
-                    CameraIndex::String(_) => position as u32,
-                },
+            .map(|(position, c)| {
+                use nokhwa::utils::CameraIndex;
+                let id = c.misc();
+                let prefix = if cfg!(target_os = "macos") {
+                    "avfoundation"
+                } else {
+                    "mediafoundation"
+                };
+                CameraEntry {
+                    position,
+                    name: c.human_name(),
+                    hardware_id: (!id.is_empty()).then(|| format!("{prefix}:{id}")),
+                    port_id: None,
+                    id,
+                    backend_index: match c.index() {
+                        CameraIndex::Index(i) => *i,
+                        CameraIndex::String(_) => position as u32,
+                    },
+                }
             })
             .collect())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn linux_identity(number: u32) -> Option<(Option<String>, Option<String>)> {
+        usb_identity(&std::path::Path::new("/sys/class/video4linux").join(format!("video{number}")))
+    }
+
     fn preference(format: FrameFormat) -> u32 {
         // Luma-native formats avoid color decoding; MJPEG saves USB bandwidth.
         match format {
@@ -240,84 +355,72 @@ mod native {
         bail!("{}", errors.join("; "))
     }
 
-    #[cfg(target_os = "macos")]
-    fn open_one(
-        entry: &CameraEntry,
-        width: u32,
-        height: u32,
-        fps: u32,
-    ) -> Result<(Camera, CameraFormat)> {
-        let index = if entry.id.is_empty() {
-            CameraIndex::Index(entry.backend_index)
-        } else {
-            CameraIndex::String(entry.id.clone())
-        };
-        // Camera::new(None) applies the first listed mode immediately. On a
-        // FaceTime camera that can be a range minimum the backend rejects.
-        // Enumerate without configuring the device, then construct each exact mode.
-        let formats = nokhwa_bindings_macos::AVCaptureDevice::new(&index)
-            .and_then(|device| device.supported_formats())
-            .context("Enumerate AVFoundation camera modes")?;
-        try_camera_modes(rank(&formats, width, height, fps), |mode| {
-            let request =
-                RequestedFormat::with_formats(RequestedFormatType::Exact(mode), frame_formats());
-            let mut camera =
-                Camera::new(index.clone(), request).context("Configure camera mode")?;
-            camera.open_stream().context("Open camera stream")?;
-            let actual = camera.camera_format();
-            Ok((camera, actual))
-        })
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn open_one(
-        entry: &CameraEntry,
-        width: u32,
-        height: u32,
-        fps: u32,
-    ) -> Result<(Camera, CameraFormat)> {
-        let index = CameraIndex::Index(entry.backend_index);
-        let mut camera = Camera::new(
-            index.clone(),
-            RequestedFormat::with_formats(RequestedFormatType::None, frame_formats()),
-        )
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let formats = camera.compatible_camera_formats().unwrap_or_default();
-        let mut ranked = rank(&formats, width, height, fps);
-        if ranked.is_empty() {
-            // Some backends cannot enumerate modes: request common formats exactly.
-            ranked = [FrameFormat::YUYV, FrameFormat::MJPEG, FrameFormat::NV12]
-                .map(|f| CameraFormat::new(Resolution::new(width, height), f, fps))
-                .to_vec();
-        }
-        let mut errors = Vec::new();
-        for format in ranked.into_iter().take(4) {
-            // All formats, including GRAY (RgbFormat's own list excludes it);
-            // decoding to RGB handles every one of them.
-            let request =
-                RequestedFormat::with_formats(RequestedFormatType::Exact(format), frame_formats());
-            let result = camera
-                .set_camera_requset(request)
-                .and_then(|_| camera.open_stream());
-            match result {
-                Ok(()) => {
-                    let actual = camera.camera_format();
-                    return Ok((camera, actual));
-                }
-                Err(e) => errors.push(format!("{format}: {e}")),
-            }
-        }
-        bail!("{}", errors.join("; "))
-    }
     pub fn open(
         device: &str,
         width: u32,
         height: u32,
         fps: u32,
     ) -> Result<(Box<dyn FrameSource>, String)> {
+        let device = device.to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let (ready, opened) = mpsc::sync_channel(0);
+        let (events, receiver) = mpsc::sync_channel(0);
+        let (worker_alive, exit) = mpsc::sync_channel::<()>(0);
+        let worker = thread::Builder::new().name("native-camera".into()).spawn(move || {
+            let _worker_alive = worker_alive;
+            let (camera, entry, frame) = match open_initial(&device, width, height, fps) {
+                Ok(opened) => opened,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            let format = camera.format;
+            let name = entry.hardware_id.as_ref().or(entry.port_id.as_ref());
+            let identity = match parse(&device) {
+                bound @ Selector::Identity(_) => Some(bound),
+                _ => name.map(|id| Selector::Identity(id.clone())),
+            };
+            let label = format!(
+                "{} ({}) · {}×{} {:?} @ {} fps",
+                entry.name, name.unwrap_or(&entry.id),
+                format.width(), format.height(), format.format(), format.frame_rate(),
+            );
+            if ready.send(Ok(label)).is_err() {
+                return;
+            }
+            capture_frames(camera, frame, &flag, &events, move || {
+                let identity = identity.as_ref().context("Camera has no stable identity; select its device and restart acquisition")?;
+                let entry = candidates(identity, &list()?)?.remove(0);
+                let camera = NativeCamera::open(&entry, width, height, fps)?;
+                ensure!(camera.format.resolution() == format.resolution(),
+                    "Camera returned at {}×{}; restore its original {}×{} mode or restart and check calibration",
+                    camera.format.width(), camera.format.height(), format.width(), format.height());
+                Ok(camera)
+            }, NativeCamera::read);
+        })?;
+        let description = opened
+            .recv()
+            .context("Camera worker stopped during startup")??;
+        Ok((
+            Box::new(CameraStream {
+                receiver: Some(receiver),
+                stop,
+                worker: Some(worker),
+                exit,
+            }),
+            description,
+        ))
+    }
+
+    fn open_initial(
+        device: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<(NativeCamera, CameraEntry, GrayFrame)> {
         let selector = parse(device);
-        // A missing device path fails at once, without enumerating cameras
-        // (which can wait on an OS permission prompt).
         if let Selector::Path(path) = &selector {
             ensure!(
                 std::path::Path::new(path).exists(),
@@ -325,59 +428,189 @@ mod native {
             );
         }
         let cameras = list()?;
-        let selected = candidates(&selector, &cameras).map_err(|e| {
-            if cameras.is_empty() {
-                anyhow::anyhow!("No camera found")
-            } else {
-                anyhow::anyhow!("{e}. {}", describe(&cameras))
-            }
-        })?;
+        let selected = candidates(&selector, &cameras)
+            .map_err(|e| anyhow::anyhow!("{e}. {}", describe(&cameras)))?;
         let mut failures = Vec::new();
-        for entry in &selected {
-            match open_one(entry, width, height, fps) {
-                Ok((camera, format)) => {
-                    let label = format!(
-                        "{} · {}×{} {:?} @ {} fps",
-                        if entry.id.is_empty() {
-                            entry.name.clone()
-                        } else {
-                            format!("{} ({})", entry.name, entry.id)
-                        },
-                        format.resolution().width(),
-                        format.resolution().height(),
-                        format.format(),
-                        format.frame_rate()
-                    );
-                    return Ok((
-                        Box::new(NativeCamera {
-                            camera,
-                            width,
-                            height,
-                            sequence: 0,
-                            luma: Vec::new(),
-                        }),
-                        label,
-                    ));
-                }
-                Err(e) => failures.push(format!("{entry}: {e:#}")),
+        for entry in selected {
+            match NativeCamera::open(&entry, width, height, fps).and_then(|mut camera| {
+                let first = camera.read()?;
+                Ok((camera, first))
+            }) {
+                Ok((camera, first)) => return Ok((camera, entry, first)),
+                Err(error) => failures.push(format!("{entry}: {error:#}")),
             }
         }
         bail!(
-            "Cannot open camera \"{device}\" (it may be in use by another program or Rekkefly window). {}",
+            "Cannot open camera {device:?} (it may be in use by another program or Rekkefly window). {}",
             failures.join(" | ")
         )
     }
+
+    /// The driver lives on this thread. A synchronous handoff keeps the
+    /// control loop responsive during reads/reopens without queuing live frames.
+    fn capture_frames<C>(
+        camera: C,
+        first: GrayFrame,
+        stop: &AtomicBool,
+        events: &mpsc::SyncSender<FramePoll>,
+        mut reopen: impl FnMut() -> Result<C>,
+        mut read: impl FnMut(&mut C) -> Result<GrayFrame>,
+    ) {
+        let mut camera = Some(camera);
+        let mut first = Some(first);
+        let mut sequence = 0;
+        let initial_retry = Duration::from_millis(250);
+        let mut retry = initial_retry;
+        while !stop.load(Ordering::Relaxed) {
+            let result = if let Some(frame) = first.take() {
+                Ok(frame)
+            } else if let Some(current) = &mut camera {
+                read(current)
+            } else {
+                thread::park_timeout(retry);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                reopen().and_then(|mut reopened| {
+                    let frame = read(&mut reopened)?;
+                    camera = Some(reopened);
+                    Ok(frame)
+                })
+            };
+            let event = match result {
+                Ok(mut frame) => {
+                    retry = initial_retry;
+                    frame.sequence = sequence;
+                    sequence += 1;
+                    FramePoll::Frame(frame)
+                }
+                Err(error) => {
+                    if camera.take().is_none() {
+                        retry = (retry * 2).min(Duration::from_secs(5));
+                    }
+                    FramePoll::Waiting(Some(format!("{error:#}")))
+                }
+            };
+            if events.send(event).is_err() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn capture_worker_retries_a_failed_stream_and_keeps_sequence() {
+        let stop = AtomicBool::new(false);
+        let (sender, events) = mpsc::sync_channel(0);
+        let frame = || GrayFrame::new(1, 1, vec![0], 0, 999).unwrap();
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let mut retries = 0;
+                capture_frames(
+                    0,
+                    frame(),
+                    &stop,
+                    &sender,
+                    || {
+                        retries += 1;
+                        ensure!(retries > 1, "Camera missing");
+                        Ok(1)
+                    },
+                    |camera| {
+                        ensure!(*camera != 0, "Camera disconnected");
+                        Ok(frame())
+                    },
+                );
+            });
+            assert!(
+                matches!(events.recv().unwrap(), FramePoll::Frame(frame) if frame.sequence == 0)
+            );
+            assert!(
+                matches!(events.recv().unwrap(), FramePoll::Waiting(Some(error)) if error == "Camera disconnected")
+            );
+            assert!(
+                matches!(events.recv().unwrap(), FramePoll::Waiting(Some(error)) if error == "Camera missing")
+            );
+            assert!(
+                matches!(events.recv().unwrap(), FramePoll::Frame(frame) if frame.sequence == 1)
+            );
+            stop.store(true, Ordering::Relaxed);
+            drop(events);
+            worker.join().unwrap();
+        });
+    }
+
+    struct CameraStream {
+        receiver: Option<mpsc::Receiver<FramePoll>>,
+        stop: Arc<AtomicBool>,
+        worker: Option<thread::JoinHandle<()>>,
+        exit: mpsc::Receiver<()>,
+    }
+    impl FrameSource for CameraStream {
+        fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<GrayFrame>> {
+            loop {
+                match self.poll_frame(stop)? {
+                    FramePoll::Frame(frame) => return Ok(Some(frame)),
+                    FramePoll::End => return Ok(None),
+                    FramePoll::Waiting(_) => {}
+                }
+            }
+        }
+        fn poll_frame(&mut self, stop: &AtomicBool) -> Result<FramePoll> {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(FramePoll::End);
+            }
+            match self
+                .receiver
+                .as_ref()
+                .unwrap()
+                .recv_timeout(Duration::from_millis(25))
+            {
+                Ok(event) => Ok(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => Ok(FramePoll::Waiting(None)),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("Camera worker stopped unexpectedly")
+                }
+            }
+        }
+    }
+    impl Drop for CameraStream {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.receiver.take();
+            if let Some(worker) = self.worker.take() {
+                worker.thread().unpark();
+                // Driver teardown and Media Foundation's synchronous read can stall.
+                // Let the recorder and process shut down independently in that case.
+                if self.exit.recv_timeout(Duration::from_secs(3))
+                    == Err(mpsc::RecvTimeoutError::Disconnected)
+                {
+                    let _ = worker.join();
+                }
+            }
+        }
+    }
+
     struct NativeCamera {
-        camera: Camera,
+        capture: Capture,
+        format: CameraFormat,
         width: u32,
         height: u32,
-        sequence: u64,
         luma: Vec<u8>,
     }
     impl NativeCamera {
+        fn open(entry: &CameraEntry, width: u32, height: u32, fps: u32) -> Result<Self> {
+            let (capture, format) = Capture::open(entry, width, height, fps)?;
+            Ok(Self {
+                capture,
+                format,
+                width,
+                height,
+                luma: Vec::new(),
+            })
+        }
         /// Direct luma from V4L2 buffers, whose format labels are reliable.
         #[cfg(target_os = "linux")]
-        fn fast_luma(&mut self, buffer: &nokhwa::Buffer) -> Option<(u32, u32)> {
+        fn fast_luma(&mut self, buffer: &Buffer) -> Option<(u32, u32)> {
             let (w, h) = (buffer.resolution().width(), buffer.resolution().height());
             let n = w as usize * h as usize;
             let data = buffer.buffer();
@@ -410,16 +643,14 @@ mod native {
             Some((w, h))
         }
         #[cfg(not(target_os = "linux"))]
-        fn fast_luma(&mut self, _: &nokhwa::Buffer) -> Option<(u32, u32)> {
+        fn fast_luma(&mut self, _: &Buffer) -> Option<(u32, u32)> {
             None
         }
-    }
-    impl FrameSource for NativeCamera {
-        fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<GrayFrame>> {
-            if stop.load(Ordering::Relaxed) {
-                return Ok(None);
-            }
-            let buffer = self.camera.frame().context("Read camera frame")?;
+        fn read(&mut self) -> Result<GrayFrame> {
+            let buffer = self
+                .capture
+                .read(self.format)
+                .context("Read camera frame")?;
             let time = unix_ns();
             let (w, h) = match self.fast_luma(&buffer) {
                 Some(size) => size,
@@ -444,14 +675,7 @@ mod native {
                 self.width,
                 self.height,
             )?;
-            let frame = GrayFrame::new(self.width, self.height, pixels, time, self.sequence)?;
-            self.sequence += 1;
-            Ok(Some(frame))
-        }
-    }
-    impl Drop for NativeCamera {
-        fn drop(&mut self) {
-            let _ = self.camera.stop_stream();
+            GrayFrame::new(self.width, self.height, pixels, time, 0)
         }
     }
 }
@@ -508,6 +732,8 @@ mod tests {
             position,
             name: (*name).into(),
             id: (*id).into(),
+            hardware_id: None,
+            port_id: None,
             backend_index: *n,
         })
         .collect()
@@ -520,6 +746,79 @@ mod tests {
         assert_eq!(parse("1"), Selector::Index(1));
         assert_eq!(parse("/dev/video2"), Selector::Path("/dev/video2".into()));
         assert_eq!(parse("C920"), Selector::Name("C920".into()));
+        assert_eq!(
+            parse("usb:0c45:6366:M01:video:0"),
+            Selector::Identity("usb:0c45:6366:M01:video:0".into())
+        );
+    }
+
+    #[test]
+    fn binding_follows_serial_and_rejects_missing_or_duplicate_matches() {
+        let mut cameras = cams();
+        let id = "usb:0c45:6366:M01:video:0";
+        let selector = parse(id);
+        cameras[1].hardware_id = Some(id.into());
+        assert_eq!(cameras[1].preferred_selector(), id);
+        assert_eq!(candidates(&selector, &cameras).unwrap()[0].backend_index, 2);
+        cameras[1].backend_index = 12;
+        cameras.swap(0, 1);
+        assert_eq!(
+            candidates(&selector, &cameras).unwrap()[0].backend_index,
+            12
+        );
+        cameras[1].hardware_id = Some(id.into());
+        let port = "usb-port:0000:00:14.0:4.1:video:0";
+        cameras[0].port_id = Some(port.into());
+        assert!(
+            candidates(&selector, &cameras)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicated")
+        );
+        assert_eq!(
+            candidates(&parse(port), &cameras).unwrap()[0].backend_index,
+            12
+        );
+        cameras[1].hardware_id = None;
+        cameras.remove(0);
+        assert!(
+            candidates(&selector, &cameras)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
+    }
+
+    #[test]
+    fn sysfs_serial_survives_socket_and_node_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let bus = temp.path().join("controller-test/usb1");
+        let device = bus.join("1-4.1");
+        let video = device.join("video4linux/video2");
+        std::fs::create_dir_all(&video).unwrap();
+        for (key, value) in [
+            ("idVendor", "0C45\n"),
+            ("idProduct", "6366\n"),
+            ("serial", "M01\n"),
+        ] {
+            std::fs::write(device.join(key), value).unwrap();
+        }
+        std::fs::write(video.join("index"), "0\n").unwrap();
+        let original = usb_identity(&video).unwrap();
+        assert_eq!(original.0.as_deref(), Some("usb:0c45:6366:M01:video:0"));
+        assert_eq!(
+            original.1.as_deref(),
+            Some("usb-port:controller-test:4.1:video:0")
+        );
+        let moved = bus.join("1-4.2");
+        std::fs::rename(device, &moved).unwrap();
+        let new_video = moved.join("video4linux/video12");
+        std::fs::rename(moved.join("video4linux/video2"), &new_video).unwrap();
+        let reconnected = usb_identity(&new_video).unwrap();
+        assert_eq!(original.0, reconnected.0);
+        assert_ne!(original.1, reconnected.1);
+        std::fs::remove_file(moved.join("serial")).unwrap();
+        assert_eq!(usb_identity(&new_video).unwrap(), (None, reconnected.1));
     }
     #[test]
     fn numbers_are_positions_among_capture_cameras_not_dev_nodes() {

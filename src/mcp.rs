@@ -244,7 +244,7 @@ impl Server {
         let cameras = source::list_cameras()?;
         Ok(json!({
             "cameras": cameras,
-            "hint": "Use the number before the colon (or the device path or part of the name) as `device`.",
+            "hint": "Use a hardware ID, the number before the colon, a device path, or part of the name as `device`.",
         })
         .into())
     }
@@ -1057,7 +1057,7 @@ pub fn tools() -> Vec<Value> {
             "Start a rig",
             "Start tracking headless with a config and publish its outputs (Kinefly ZMQ, UDP). Give a camera `device`, a `video` file or `demo` to override the config's source for this run only; the other overrides apply to this run only too. Returns the rig's status once it shows its first frame (or fails).",
             json!({"config": string("A config name or path. Default: the next free rig config (camera-a, camera-b, …)."),
-                   "device": string("Camera for this run: auto, a number from list_cameras, a device path or part of the name."),
+                   "device": string("Camera for this run: auto, a hardware ID or number from list_cameras, a device path or part of the name."),
                    "video": string("Track this video file for this run (AVI natively; other formats need FFmpeg). Uses the video's own markers if it has them."),
                    "demo": boolean("Track the simulated fly for this run."),
                    "label": string("Label (instance name) for this run; also the rig's id here."),

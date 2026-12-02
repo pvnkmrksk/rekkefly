@@ -1,14 +1,10 @@
-use rekkefly::{
-    config::Config,
-    engine::{Engine, control_command},
-    native_mailbox::Mailbox,
-    tracker::Measurement,
-};
+use rekkefly::{config::Config, engine::Engine, tracker::Measurement};
 use serde_json::{Value, json};
 use std::{
     fs,
     net::UdpSocket,
     path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 fn sender_address() -> String {
@@ -193,10 +189,43 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = Config::demo();
     config.output.enabled = false;
-    let engine = Engine::start(config, temp.path().join("rig.toml"), None).unwrap();
+    config.output.zmq_enabled = false;
+    let config_path = temp.path().join("rig.toml");
+    config.save(&config_path).unwrap();
     let directory = temp.path().join("control");
     let instance = "00000000000000000000000000000001".to_owned();
-    let mut mailbox = Mailbox::new(directory.clone(), instance.clone(), "rekkefly").unwrap();
+    struct Tracker(Child);
+    impl Drop for Tracker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let tracker = Tracker(
+        Command::new(env!("CARGO_BIN_EXE_rekkefly"))
+            .args(["--headless", "--config"])
+            .arg(&config_path)
+            .arg("--control-dir")
+            .arg(&directory)
+            .arg("--control-instance")
+            .arg(&instance)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let await_file = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.is_file() {
+            assert!(Instant::now() < deadline, "Missing {}", path.display());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let endpoint = directory.join("endpoint.json");
+    await_file(&endpoint);
+    let descriptor: Value = serde_json::from_slice(&fs::read(endpoint).unwrap()).unwrap();
+    assert_eq!(descriptor["processId"], tracker.0.id());
+    assert_eq!(descriptor["protocolVersion"], 1);
+    assert_eq!(descriptor["instance"], instance);
     let mut sequence = 0;
     let mut call = |command: &str, args: Value| {
         sequence += 1;
@@ -208,8 +237,9 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
             .unwrap()
             .as_millis() as u64
             + 5000;
+        let temporary = request.with_extension("writing");
         fs::write(
-            request,
+            &temporary,
             json!({
                 "id": id, "instance": instance, "command": command, "args": args,
                 "expiresUtcMilliseconds": expires,
@@ -217,15 +247,15 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
             .to_string(),
         )
         .unwrap();
-        mailbox
-            .poll(|command, args| {
-                control_command(&engine, command, args).map_err(|e| format!("{e:#}"))
-            })
-            .unwrap();
+        fs::rename(temporary, request).unwrap();
+        await_file(&response);
         let reply: Value = serde_json::from_slice(&fs::read(&response).unwrap()).unwrap();
         fs::remove_file(response).unwrap();
-        assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["instance"], instance);
+        if reply["ok"] == false {
+            return reply;
+        }
+        assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["result"]["queued"], command != "status");
         reply["result"].clone()
     };
@@ -243,6 +273,7 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
         }
     };
 
+    wait(&mut call, &|status| status["frames"].as_u64().unwrap() > 0);
     call("pause", json!({}));
     wait(&mut call, &|status| status["paused"] == true);
     let root = temp.path().join("take");
@@ -261,11 +292,14 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
     wait(&mut call, &|status| {
         status["recording"]["accepted"].as_u64().unwrap() >= 3
     });
+    let repeated = call("record_start", json!({"directory": root}));
+    assert_eq!(repeated["recording"]["directory"], take.to_str().unwrap());
     let wrong_stop = "00000000000000000000000000000002";
-    call(
+    let rejected = call(
         "record_stop",
         json!({"expected_directory": temp.path().join("other-take"), "stop_request_id": wrong_stop}),
     );
+    assert_eq!(rejected["ok"], false, "{rejected}");
     let still_active = wait(&mut call, &|status| status["command_error"].is_string());
     assert_eq!(still_active["recording"]["active"], true);
     assert!(!receipt_path.exists());
@@ -290,5 +324,23 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
     wait(&mut call, &|status| {
         status["frames"].as_u64().unwrap() > frames
     });
-    engine.wait();
+    let archived = call("record_start", json!({"directory": root}));
+    assert_eq!(archived["ok"], false, "{archived}");
+
+    let second_root = temp.path().join("take-2");
+    let new_take = call("record_start", json!({"directory": second_root}));
+    assert_eq!(new_take["recording"]["active"], true);
+    let fenced = call(
+        "record_stop",
+        json!({"expected_directory": root, "stop_request_id": stop}),
+    );
+    assert_eq!(fenced["ok"], false, "{fenced}");
+    let second_stop = "00000000000000000000000000000004";
+    call(
+        "record_stop",
+        json!({"expected_directory": second_root, "stop_request_id": second_stop}),
+    );
+    wait(&mut call, &|status| {
+        status["recording"]["finalized"] == true
+    });
 }

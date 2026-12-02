@@ -5,7 +5,6 @@ use rekkefly::{
     config::{Config, Overrides, SourceConfig, camera_source},
     engine::{Engine, StartOptions},
     lock::ConfigLock,
-    source,
 };
 use std::{
     path::{Path, PathBuf},
@@ -45,7 +44,7 @@ struct Args {
     #[arg(long, num_args = 0..=1, default_missing_value = "auto", conflicts_with_all = ["init", "benchmark", "screenshot", "list_cameras", "video", "device", "label"])]
     rigs: Option<PathBuf>,
     /// Use this camera for this run: auto, a number from --list-cameras, a
-    /// device path or part of the camera name. Not saved to the config.
+    /// hardware ID, device path or part of the camera name. Not saved to the config.
     #[arg(long, conflicts_with = "video")]
     device: Option<String>,
     /// Track this video file for this run (same as the VIDEO argument).
@@ -93,7 +92,7 @@ struct Args {
     /// Stop after this many processed frames.
     #[arg(long)]
     frames: Option<u64>,
-    /// List cameras with the numbers to use for `device`, then exit.
+    /// List camera numbers and available hardware IDs, then exit.
     #[arg(long)]
     list_cameras: bool,
     /// Use the simulated fly instead of the camera for this run.
@@ -369,14 +368,18 @@ fn run() -> Result<()> {
         None => {}
     }
     if args.list_cameras {
-        let cameras = source::list_cameras()?;
+        let devices = rekkefly::camera::list()?;
         if args.json {
-            println!("{}", serde_json::json!({ "cameras": cameras }));
-        } else if cameras.is_empty() {
+            let cameras: Vec<_> = devices.iter().map(ToString::to_string).collect();
+            println!(
+                "{}",
+                serde_json::json!({ "cameras": cameras, "devices": devices })
+            );
+        } else if devices.is_empty() {
             println!("No cameras found.");
         } else {
-            println!("Use the number (or the path/name) as source.device:");
-            for camera in cameras {
+            println!("Use a hardware ID, number, path or name as source.device:");
+            for camera in devices {
                 println!("  {camera}");
             }
         }
