@@ -26,6 +26,7 @@ pub struct RecordingState {
     pub take_id: Option<String>,
     pub control_stop_id: Option<String>,
     pub capture_pause_count: u64,
+    pub camera_disconnect_count: u64,
     pub accepted: u64,
     pub written: u64,
     /// Bytes written to video segments so far.
@@ -62,7 +63,8 @@ impl Recorder {
             unix_ns(),
             std::process::id()
         ));
-        fs::create_dir_all(&directory).context("Create video recording directory")?;
+        fs::create_dir_all(&root).context("Create recording root")?;
+        fs::create_dir(&directory).context("Create new video recording directory")?;
         config.save(&directory.join("config.toml"))?;
         let background = config.resolve(config_path, &config.tracking.background_path);
         if background.is_file() {
@@ -105,6 +107,7 @@ impl Recorder {
                     let body = serde_json::json!({"schemaVersion":1,"takeId":receipt.take_id,"directory":directory,
                         "state":if receipt.error.is_none(){"complete"}else{"failed"},"writersDrained":true,
                         "control_stop_id":receipt.control_stop_id,"capture_pause_count":receipt.capture_pause_count,
+                        "camera_disconnect_count":receipt.camera_disconnect_count,
                         "accepted":receipt.accepted,"written":receipt.written,"bytes":receipt.bytes,"error":receipt.error});
                     let temporary = directory.join("completion.json.writing");
                     fs::write(&temporary, serde_json::to_vec_pretty(&body)?)?;
@@ -137,6 +140,11 @@ impl Recorder {
             self.shared.lock().unwrap().capture_pause_count += 1;
         }
     }
+    pub fn camera_disconnected(&mut self) {
+        if self.accepting() {
+            self.shared.lock().unwrap().camera_disconnect_count += 1;
+        }
+    }
     pub fn request_stop(&mut self) {
         self.sender.take();
         self.shared.lock().unwrap().active = false;
@@ -147,8 +155,9 @@ impl Recorder {
             .is_none_or(|thread| thread.is_finished())
     }
     pub fn submit(&mut self, frame: Arc<GrayFrame>) -> Result<()> {
-        if let Some(error) = self.state().error {
-            bail!(error);
+        let mut state = self.shared.lock().unwrap();
+        if let Some(error) = &state.error {
+            bail!("{error}");
         }
         match self
             .sender
@@ -157,7 +166,7 @@ impl Recorder {
             .try_send(frame)
         {
             Ok(()) => {
-                self.shared.lock().unwrap().accepted += 1;
+                state.accepted += 1;
                 Ok(())
             }
             Err(error) => {
@@ -169,7 +178,7 @@ impl Recorder {
                         "Video writer stopped; inspect the recording error."
                     }
                 };
-                self.shared.lock().unwrap().error = Some(message.into());
+                state.error = Some(message.into());
                 self.sender.take();
                 bail!(message);
             }

@@ -143,7 +143,11 @@ impl Mailbox {
                 (current.saturating_add(120_000), response.clone()),
             );
             atomic(&response_path, &response)?;
-            fs::remove_file(path).map_err(|e| e.to_string())?;
+            if let Err(error) = fs::remove_file(path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(error.to_string());
+            }
         }
         Ok(())
     }

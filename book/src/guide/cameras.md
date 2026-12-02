@@ -12,12 +12,12 @@ rekkefly --list-cameras
 ```
 
 ```text
-Use the number (or the path/name) as source.device:
-  0: HD Pro Webcam C920 (/dev/video0)
-  1: USB 2.0 Camera (/dev/video2)
+Use a hardware ID, number, path or name as source.device:
+  0: USB Camera (/dev/video0) (usb:0c45:6366:M01:video:0) (usb-port:0000:00:14.0:4.1:video:0)
+  1: USB Camera (/dev/video2) (usb:0c45:6366:M02:video:0) (usb-port:0000:00:14.0:4.2:video:0)
 ```
 
-Add `--json` for a machine-readable list. On a Mac use
+Add `--json` for structured `devices` entries with `hardware_id` and `port_id`. On a Mac use
 `/Applications/Rekkefly.app/Contents/MacOS/rekkefly --list-cameras`.
 
 ## Choosing a camera
@@ -28,9 +28,18 @@ input**, or pass `--device` for one run:
 | Value | Meaning | Best for |
 | --- | --- | --- |
 | `"auto"` | The first camera that opens. Cameras in use by another rig or program are skipped | One camera |
+| `"usb:0c45:6366:M01:video:0"` | Exact Linux USB vendor, product, serial and capture-interface ID. Compatible with HejjéTrac | Fixed Linux rigs |
+| `"usb-port:0000:00:14.0:4.1:video:0"` | Exact Linux USB socket and capture interface | Cameras with duplicate or missing serials |
+| `"avfoundation:…"`, `"mediafoundation:…"` | Exact macOS or Windows camera ID supplied by the operating system | Fixed macOS and Windows rigs |
 | `"0"`, `"1"`, … | The camera's position in `--list-cameras`, from 0 | Quick setups |
 | `/dev/v4l/by-id/usb-…-video-index0` | A Linux device path. Stays the same when cameras are re-plugged in another order | Fixed Linux rigs |
-| `"C920"` | Part of the camera's name | Mac and Windows rigs with different camera models |
+| `"C920"` | Part of the camera's name | Rigs with different camera models |
+
+Selecting a listed camera in Settings uses its hardware ID when one is
+available. Save its configuration to keep that binding across launches.
+Missing or duplicate IDs fail exact selection. macOS and Windows IDs identify
+the device as seen by the operating system. Whether those IDs follow a
+camera across sockets depends on the system and camera.
 
 On Linux, USB cameras also create metadata-only `/dev/video*` nodes. Rekkefly
 lists only nodes that capture video, in number order, so `"1"` means the second
@@ -78,6 +87,21 @@ In a window opened without a camera, Rekkefly plays the
 so you can work on the markers and settings. Click **Retry camera** after
 connecting one. Headless runs and rigs started from a manifest stop with an
 error instead.
+
+## Reconnection after capture starts
+
+Rekkefly releases the failed stream and retries the same camera with increasing
+delays. Exact bindings keep their saved ID. With other selectors, Rekkefly uses
+the opened camera's hardware ID or its Linux USB socket when available. Choose
+an explicit socket if identical cameras share a serial. Cameras with no
+recoverable identity need a manual restart. The preview holds the last image
+and the status shows that the camera is reconnecting.
+
+An open recording and the pause state survive the outage. Tracking, output and
+video get new frames when the camera returns. The recording timestamps preserve
+the gap, and the controller can stop the take during the interruption.
+Linux and macOS also retry after a frame timeout. Windows recovery starts when
+the Media Foundation driver reports a read failure or device loss.
 
 ## Network streams
 

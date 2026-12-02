@@ -64,7 +64,7 @@ Start tracking headless with a config and publish its outputs (Kinefly ZMQ, UDP)
 | --- | --- | --- | --- |
 | `config` | string |  | A config name or path. Default: the next free rig config (camera-a, camera-b, …). |
 | `demo` | boolean |  | Track the simulated fly for this run. |
-| `device` | string |  | Camera for this run: auto, a number from list_cameras, a device path or part of the name. |
+| `device` | string |  | Camera for this run: auto, a hardware ID or number from list_cameras, a device path or part of the name. |
 | `fast` | boolean |  | With a video: as fast as possible instead of at its frame rate. |
 | `frames` | integer, ≥ 0 |  | Stop after this many frames. |
 | `label` | string |  | Label (instance name) for this run; also the rig's id here. |

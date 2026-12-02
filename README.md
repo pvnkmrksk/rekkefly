@@ -75,10 +75,10 @@ This README is the tour. The [documentation](https://pvnkmrksk.github.io/rekkefl
 
 | Computer | Download | Install |
 | --- | --- | --- |
-| Mac, Apple silicon (M1 and later) | `Rekkefly-0.6.5-macos-arm64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
-| Mac, Intel | `Rekkefly-0.6.5-macos-x64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
-| Windows 10/11 | `Rekkefly-0.6.5-windows-x64-setup.exe` | Run it. No administrator rights needed |
-| Ubuntu 22.04 or newer | `rekkefly_0.6.5_amd64.deb` | `sudo apt install ./rekkefly_0.6.5_amd64.deb` |
+| Mac, Apple silicon (M1 and later) | `Rekkefly-0.6.6-macos-arm64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
+| Mac, Intel | `Rekkefly-0.6.6-macos-x64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
+| Windows 10/11 | `Rekkefly-0.6.6-windows-x64-setup.exe` | Run it. No administrator rights needed |
+| Ubuntu 22.04 or newer | `rekkefly_0.6.6_amd64.deb` | `sudo apt install ./rekkefly_0.6.6_amd64.deb` |
 
 On a Mac, the first launch may be blocked because the app is not notarized. See [Mac: first launch](#mac-first-launch).
 
@@ -337,6 +337,7 @@ rekkefly clip phone.m4v moth.avi --duration 30 --quality 75
 ## Several rigs at once
 
 Each rig needs its own **camera**, its own **ports** and its own **config file**, which holds its markers, background and recordings. Rekkefly checks all three before starting anything, so two rigs can never fight over a camera or a port.
+Use the [camera hardware ID](book/src/guide/cameras.md#choosing-a-camera) as the rig’s `device` for a persistent binding. Rekkefly retries the same camera if it drops out during tracking.
 
 ### Quick: one more window
 
@@ -418,6 +419,9 @@ Use the number (or the path/name) as source.device:
 ---
 
 ## Recording video
+
+MATREX VR can [start and stop an experiment-owned take](book/src/guide/recording.md#experiment-owned-recording).
+Rekkefly saves the video and completion receipt under the run and rig directory MATREX VR supplies.
 
 Press **Record**, start with `--record`, or set `record = true` for a rig. Each session gets its own folder under `recording.directory`:
 
@@ -567,7 +571,7 @@ The installer puts Rekkefly under `%LOCALAPPDATA%\Programs\Rekkefly`, with Start
 
 ### Ubuntu
 
-`sudo apt install ./rekkefly_0.6.5_amd64.deb` puts `rekkefly` on your PATH and adds a menu entry with **Start all rigs** and **Open the Bogong moth example** actions. Configs live in `~/.config/rekkefly/configs`. Builds target Ubuntu 22.04 and newer on x86-64.
+`sudo apt install ./rekkefly_0.6.6_amd64.deb` puts `rekkefly` on your PATH and adds a menu entry with **Start all rigs** and **Open the Bogong moth example** actions. Configs live in `~/.config/rekkefly/configs`. Builds target Ubuntu 22.04 and newer on x86-64.
 
 ### Portable folders
 

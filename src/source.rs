@@ -20,6 +20,18 @@ use std::{
 
 pub trait FrameSource {
     fn next_frame(&mut self, stop: &AtomicBool) -> Result<Option<GrayFrame>>;
+
+    fn poll_frame(&mut self, stop: &AtomicBool) -> Result<FramePoll> {
+        Ok(match self.next_frame(stop)? {
+            Some(frame) => FramePoll::Frame(frame),
+            None => FramePoll::End,
+        })
+    }
+}
+pub enum FramePoll {
+    Frame(GrayFrame),
+    Waiting(Option<String>),
+    End,
 }
 pub type ChildControl = Arc<Mutex<Option<Child>>>;
 /// An open source and a short human-readable description of it.
