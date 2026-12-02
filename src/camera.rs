@@ -792,7 +792,7 @@ mod tests {
     #[test]
     fn sysfs_serial_survives_socket_and_node_changes() {
         let temp = tempfile::tempdir().unwrap();
-        let bus = temp.path().join("0000:00:14.0/usb1");
+        let bus = temp.path().join("controller-test/usb1");
         let device = bus.join("1-4.1");
         let video = device.join("video4linux/video2");
         std::fs::create_dir_all(&video).unwrap();
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(original.0.as_deref(), Some("usb:0c45:6366:M01:video:0"));
         assert_eq!(
             original.1.as_deref(),
-            Some("usb-port:0000:00:14.0:4.1:video:0")
+            Some("usb-port:controller-test:4.1:video:0")
         );
         let moved = bus.join("1-4.2");
         std::fs::rename(device, &moved).unwrap();
