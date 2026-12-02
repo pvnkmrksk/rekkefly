@@ -7,7 +7,7 @@ change behaviour; such changes are listed under **Changed**).
 
 ## [Unreleased]
 
-## [0.6.6] - 2026-12-02
+## [0.6.6] - 2026-12-03
 
 ### Added
 
