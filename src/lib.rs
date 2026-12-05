@@ -11,6 +11,7 @@ pub mod geometry;
 pub mod gui;
 pub mod installation;
 pub mod lock;
+pub mod math;
 pub mod mcp;
 pub mod measurement_log;
 pub mod native_mailbox;
