@@ -4,9 +4,10 @@
 use crate::{
     config::{Config, Point},
     frame::GrayFrame,
+    math::{distance, hypot_f32, point_at},
     tracker::{Measurement, PartState},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 
 /// Left, right, head and abdomen, as in the GUI.
 const COLORS: [[u8; 3]; 4] = [
@@ -60,7 +61,7 @@ impl Canvas {
             let hi_y = ((cy + pad).ceil() as i64).min(bottom);
             for y in lo_y..=hi_y {
                 for x in lo_x..=hi_x {
-                    let d = (x as f32 - cx).hypot(y as f32 - cy);
+                    let d = hypot_f32(x as f32 - cx, y as f32 - cy);
                     let cover = (r + 0.5 - d).clamp(0.0, 1.0);
                     let m = &mut mask[(y - top) as usize * w + (x - left) as usize];
                     *m = m.max(cover);
@@ -69,7 +70,7 @@ impl Canvas {
         };
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            let steps = (a.distance(b) * 2.0).ceil().max(1.0) as usize;
+            let steps = (distance(a, b) * 2.0).ceil().max(1.0) as usize;
             for k in 0..=steps {
                 let t = k as f32 / steps as f32;
                 splat(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
@@ -100,7 +101,7 @@ impl Canvas {
     pub fn arc(&mut self, centre: Point, radius: f32, from: f32, to: f32, color: [u8; 3]) {
         let steps = ((to - from).abs() * radius / 3.0).ceil().max(2.0) as usize;
         let points: Vec<Point> = (0..=steps)
-            .map(|k| centre.at(radius, from + (to - from) * k as f32 / steps as f32))
+            .map(|k| point_at(centre, radius, from + (to - from) * k as f32 / steps as f32))
             .collect();
         self.stroke(&points, 1.4, color, 0.75);
     }
@@ -118,8 +119,21 @@ impl Canvas {
         Ok(out)
     }
     pub fn to_jpeg(&self, quality: u8) -> Result<Vec<u8>> {
+        ensure!(
+            self.width > 0
+                && self.height > 0
+                && self.width <= u16::MAX as u32
+                && self.height <= u16::MAX as u32,
+            "Canvas dimensions {}×{} exceed JPEG limits",
+            self.width,
+            self.height
+        );
+        ensure!(
+            self.pixels.len() == self.width as usize * self.height as usize * 3,
+            "Canvas pixel buffer length does not match dimensions"
+        );
         let mut out = Vec::new();
-        jpeg_encoder::Encoder::new(&mut out, quality)
+        jpeg_encoder::Encoder::new(&mut out, quality.clamp(1, 100))
             .encode(
                 &self.pixels,
                 self.width as u16,
@@ -179,8 +193,8 @@ pub fn render(frame: &GrayFrame, config: &Config, measurement: Option<&Measureme
         canvas.arc(s.hinge, s.outer_radius, from, to, color);
         for a in [from, to] {
             canvas.line(
-                s.hinge.at(s.inner_radius, a),
-                s.hinge.at(s.outer_radius, a),
+                point_at(s.hinge, s.inner_radius, a),
+                point_at(s.hinge, s.outer_radius, a),
                 1.4,
                 color,
                 0.75,
@@ -197,12 +211,12 @@ pub fn render(frame: &GrayFrame, config: &Config, measurement: Option<&Measureme
                 let reach = s.outer_radius + 12.0 * scale;
                 canvas.line(
                     s.hinge,
-                    s.hinge.at(reach, a),
+                    point_at(s.hinge, reach, a),
                     width + 2.0,
                     [12, 14, 18],
                     alpha * 0.6,
                 );
-                canvas.line(s.hinge, s.hinge.at(reach, a), width, color, alpha);
+                canvas.line(s.hinge, point_at(s.hinge, reach, a), width, color, alpha);
             }
         }
         canvas.dot(s.hinge, 4.0 * scale, color);

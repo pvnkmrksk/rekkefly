@@ -9,7 +9,7 @@
 use crate::{
     config::{Config, Point},
     frame::GrayFrame,
-    tracker::wrap_angle,
+    math::{angle_to, distance, exp_f32, hypot_f32, point_at, sin_f32, wrap_angle_f32},
 };
 use std::f32::consts::{PI, TAU};
 
@@ -226,11 +226,13 @@ impl Scene {
         let tail = self.map(TAIL);
         let (dx, dy) = (head.x - tail.x, head.y - tail.y);
         let t = ((hinge.x - tail.x) * dx + (hinge.y - tail.y) * dy) / (dx * dx + dy * dy);
-        let origin = Point {
-            x: tail.x + t * dx,
-            y: tail.y + t * dy,
-        }
-        .angle_to(hinge);
+        let origin = angle_to(
+            Point {
+                x: tail.x + t * dx,
+                y: tail.y + t * dy,
+            },
+            hinge,
+        );
         let other = self.map(HINGES[1 - wing]);
         let w = if wing == 0 {
             (other.x - hinge.x, other.y - hinge.y)
@@ -252,7 +254,7 @@ impl Scene {
                     x: x as f32 / self.sx,
                     y: y as f32 / self.sy,
                 };
-                let radius = HINGES[wing].distance(p);
+                let radius = distance(HINGES[wing], p);
                 if radius > self.options.wing_length + 12.0 || radius < 8.0 {
                     continue;
                 }
@@ -260,7 +262,7 @@ impl Scene {
                     x: x as f32,
                     y: y as f32,
                 };
-                let angle = (wrap_angle(hinge.angle_to(image) - origin) * sense).to_degrees();
+                let angle = (wrap_angle_f32(angle_to(hinge, image) - origin) * sense).to_degrees();
                 if (-120.0..=125.0).contains(&angle) {
                     pixels.push(WingPixel {
                         index: y * self.width + x,
@@ -276,24 +278,27 @@ impl Scene {
     pub fn truth(&self, t: f32) -> Truth {
         let o = &self.options;
         let phase = TAU * o.modulation_hz * t;
-        let turn = o.modulation_deg * phase.sin();
+        let turn = o.modulation_deg * sin_f32(phase);
         let drift = [
-            2.5 * (TAU * 0.37 * t + 1.0).sin(),
-            2.5 * (TAU * 0.29 * t + 2.0).sin(),
+            2.5 * sin_f32(TAU * 0.37 * t + 1.0),
+            2.5 * sin_f32(TAU * 0.29 * t + 2.0),
         ];
         let front = [o.front_deg + turn + drift[0], o.front_deg - turn + drift[1]];
         let back = [
-            o.back_deg - 0.3 * turn + 1.5 * (TAU * 0.5 * t).sin(),
-            o.back_deg + 0.3 * turn + 1.5 * (TAU * 0.43 * t).sin(),
+            o.back_deg - 0.3 * turn + 1.5 * sin_f32(TAU * 0.5 * t),
+            o.back_deg + 0.3 * turn + 1.5 * sin_f32(TAU * 0.43 * t),
         ];
         // Leg kicks: a smooth out-and-back sweep lasting about a second.
         let pulse = |start: f32, period: f32, length: f32| {
             if !o.leg_kicks {
                 return 0.0;
             }
-            let local = (t - start).rem_euclid(period);
+            let delta = t as f64 - start as f64;
+            let per = period as f64;
+            let local = (delta - per * (delta / per).floor()) as f32;
             if local < length {
-                (PI * local / length).sin().powi(2)
+                let s = sin_f32(PI * local / length);
+                s * s
             } else {
                 0.0
             }
@@ -351,7 +356,7 @@ impl Scene {
                 let df = (front - a) / 10.0;
                 let db = (a - back) / 10.0;
                 // Wings dwell at the stroke reversals: darker envelope ends.
-                let density = 0.6 + 0.4 * (-df * df).exp() + 0.3 * (-db * db).exp();
+                let density = 0.6 + 0.4 * exp_f32(-df * df) + 0.3 * exp_f32(-db * db);
                 let radial = smoothstep((p.radius - 14.0) / 22.0)
                     * (1.0 - smoothstep((p.radius - (tip - 34.0)) / 36.0));
                 let opacity = o.wing_contrast * density * lead * trail * radial;
@@ -369,13 +374,13 @@ impl Scene {
                     x: 320.0 + side * 6.0,
                     y: 184.0,
                 };
-                let wobble = 2.0 * (TAU * 0.9 * t + side).sin();
+                let wobble = 2.0 * sin_f32(TAU * 0.9 * t + side);
                 let funiculus = Point {
                     x: base.x + side * 5.0,
                     y: base.y - 7.0,
                 };
                 let direction = (-90.0 + side * (52.0 + wobble)).to_radians();
-                let arista = funiculus.at(30.0, direction);
+                let arista = point_at(funiculus, 30.0, direction);
                 self.segment(&mut light, base, funiculus, 3.4, 44.0);
                 self.segment(&mut light, funiculus, arista, 1.3, 70.0);
             }
@@ -430,8 +435,8 @@ impl Scene {
                 origin + sense * relative_deg.to_radians()
             };
             let mut draw = |relative_deg: f32, r0: f32, r1: f32, slant: f32| {
-                let a = hinge.at(r0, image(relative_deg));
-                let b = hinge.at(r1, image(relative_deg + slant));
+                let a = point_at(hinge, r0, image(relative_deg));
+                let b = point_at(hinge, r1, image(relative_deg + slant));
                 self.veil(light, a, b, o.line_width, o.line_contrast);
             };
             for k in 0..o.lines {
@@ -441,7 +446,7 @@ impl Scene {
                 let base = -40.0 + 135.0 * h(1);
                 let swing = 10.0 + 25.0 * h(2);
                 let speed = 0.15 + 0.5 * h(3);
-                let angle = base + swing * (TAU * speed * t + TAU * h(4)).sin();
+                let angle = base + swing * sin_f32(TAU * speed * t + TAU * h(4));
                 let r0 = 45.0 + 70.0 * h(5);
                 let r1 = (r0 + 40.0 + 120.0 * h(6)).min(200.0);
                 draw(angle, r0, r1, -12.0 + 24.0 * h(7));
@@ -470,7 +475,7 @@ impl Scene {
             for x in x0..=x1 {
                 let (px, py) = (x as f32 - a.x, y as f32 - a.y);
                 let t = ((px * dx + py * dy) / length).clamp(0.0, 1.0);
-                let distance = (px - t * dx).hypot(py - t * dy);
+                let distance = hypot_f32(px - t * dx, py - t * dy);
                 let cover = (half - distance + 0.5).clamp(0.0, 1.0);
                 if cover > 0.0 {
                     light[y as usize * self.width as usize + x as usize] *= 1.0 - opacity * cover;
@@ -493,7 +498,7 @@ impl Scene {
             for x in x0..=x1 {
                 let (px, py) = (x as f32 - a.x, y as f32 - a.y);
                 let t = ((px * dx + py * dy) / length).clamp(0.0, 1.0);
-                let distance = (px - t * dx).hypot(py - t * dy);
+                let distance = hypot_f32(px - t * dx, py - t * dy);
                 let cover = (half - distance + 0.5).clamp(0.0, 1.0);
                 if cover > 0.0 {
                     let v = &mut light[y as usize * self.width as usize + x as usize];
@@ -574,7 +579,7 @@ mod tests {
         let hinge = HINGES[0];
         // Left wing: relative angle a → image angle π + a (head is up).
         let sample = |frame: &GrayFrame, rel: f32| {
-            let p = hinge.at(110.0, PI + rel);
+            let p = point_at(hinge, 110.0, PI + rel);
             frame.pixels[p.y as usize * 640 + p.x as usize] as f32
         };
         let inside = sample(&a, truth.front[0] - 0.15) - sample(&empty, truth.front[0] - 0.15);

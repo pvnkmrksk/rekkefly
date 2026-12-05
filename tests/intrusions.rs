@@ -817,3 +817,113 @@ fn leg_scenes_left_minus_right() {
         }
     }
 }
+
+/// Cross-OS deterministic bit-exact verification over 60 synthetic intrusion
+/// frames covering `WingBlur`, `Edge`, `Centroid`, `Inverted`, `Raw`, and
+/// `Difference` foregrounds plus serialized ZMQ/JSON wire payloads.
+#[test]
+fn cross_os_deterministic_digest_matches_across_detectors_and_foreground_modes() {
+    let options = SceneOptions {
+        reaching_legs: true,
+        noise: 2.0,
+        lines: 4,
+        ..SceneOptions::default()
+    };
+    let scene = Scene::new(320, 240, options);
+    let background = scene.empty();
+
+    let make_tracker = |dark_on_light: bool, subtract_background: bool| {
+        let mut c = Config::demo();
+        scene.configure(&mut c);
+        c.instance = "det-rig".into();
+        if let rekkefly::config::SourceConfig::Demo { width, height, .. } = &mut c.source {
+            *width = 320;
+            *height = 240;
+        }
+        c.tracking.dark_on_light = dark_on_light;
+        c.tracking.subtract_background = subtract_background;
+        c.tracking.left.enabled = true;
+        c.tracking.left.method = Method::WingBlur;
+        c.tracking.left.start_deg = 135.0;
+        c.tracking.left.span_deg = 145.0;
+        c.tracking.left.inner_radius = 27.5;
+        c.tracking.left.outer_radius = 92.5;
+        c.tracking.left.primary_edge = PrimaryEdge::TowardHead;
+
+        c.tracking.right.enabled = true;
+        c.tracking.right.method = Method::Edge;
+        c.tracking.right.start_deg = -100.0;
+        c.tracking.right.span_deg = 145.0;
+        c.tracking.right.inner_radius = 27.5;
+        c.tracking.right.outer_radius = 92.5;
+        c.tracking.right.primary_edge = PrimaryEdge::Strongest;
+
+        c.tracking.head.enabled = true;
+        c.tracking.head.method = Method::Centroid;
+        c.tracking.head.hinge = c.head;
+        c.tracking.head.inner_radius = 6.0;
+        c.tracking.head.outer_radius = 24.0;
+
+        c.tracking.abdomen.enabled = true;
+        c.tracking.abdomen.method = Method::WingBlur;
+        c.tracking.abdomen.hinge = c.tail;
+        c.tracking.abdomen.inner_radius = 10.0;
+        c.tracking.abdomen.outer_radius = 38.0;
+        Tracker::new(&c, 320, 240)
+    };
+
+    let trackers = [
+        make_tracker(true, false),  // Inverted
+        make_tracker(false, false), // Raw
+        make_tracker(true, true),   // Difference
+    ];
+
+    let mut digest = rekkefly::math::Digest256::new();
+    let mut m = rekkefly::tracker::Measurement::default();
+    for k in 0..60u64 {
+        let t = k as f32 / 30.0;
+        let mut frame = scene.render(t, k);
+        frame.timestamp_ns = 1_700_000_000_000_000_000 + k * 33_333_333;
+        let mode = (k % 3) as usize;
+        let bg = (mode == 2).then_some(&background);
+        trackers[mode]
+            .process_into(&frame, bg, k * 33_333_333, &mut m)
+            .unwrap();
+
+        for part in [&m.left, &m.right, &m.head, &m.abdomen] {
+            digest.update_opt_f32(part.angle_rad);
+            digest.update_opt_f32(part.image_angle_rad);
+            digest.update_f32(part.strength);
+            digest.update_f32(part.peak_gradient);
+            digest.update_f32(part.coverage);
+            digest.update_f32(part.intensity);
+            digest.update_opt_f32(part.radius_px);
+            digest.update(&(part.angles_rad.len() as u32).to_le_bytes());
+            for &v in &part.angles_rad {
+                digest.update_f32(v);
+            }
+            for &v in &part.image_angles {
+                digest.update_f32(v);
+            }
+            for &v in &part.gradients {
+                digest.update_f32(v);
+            }
+            for &v in &part.profile {
+                digest.update_f32(v);
+            }
+            for &v in &part.filtered {
+                digest.update_f32(v);
+            }
+        }
+        digest.update_opt_f32(m.left_minus_right_rad);
+        digest.update_opt_f32(m.left_plus_right_rad);
+        let wire = rekkefly::zmq_output::KineflyMessage::from(&m).to_json();
+        digest.update(wire.as_bytes());
+    }
+
+    let actual = digest.finalize_hex();
+    assert_eq!(
+        actual, "fa0b89f7c651a1b568a349d91b879712e30012bf94e97cc5d5516588a9a8c40b",
+        "cross-OS deterministic 60-frame tracking digest changed: {actual}"
+    );
+}

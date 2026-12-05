@@ -1,5 +1,8 @@
 //! Camera-coordinate geometry edits. Coupling affects calibration, not detection.
-use crate::config::{Config, Point, Sector};
+use crate::{
+    config::{Config, Point, Sector},
+    math::{angle_to, distance, hypot_f32, sin_cos_f32, wrap_degrees_f32},
+};
 use anyhow::{Context, Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +46,7 @@ pub fn center(config: &Config) -> Point {
     }
 }
 fn wrap_degrees(a: f32) -> f32 {
-    (a + 180.0).rem_euclid(360.0) - 180.0
+    wrap_degrees_f32(a)
 }
 
 /// Reflect a point in the line through the head and tail (not the screen's X axis).
@@ -62,7 +65,7 @@ pub fn mirror_wing(config: &mut Config, source: usize) {
     let s = config.sectors()[source].clone();
     let reflected = reflect(s.hinge, config.head, config.tail);
     let start = wrap_degrees(
-        2.0 * config.tail.angle_to(config.head).to_degrees() - s.start_deg - s.span_deg,
+        2.0 * angle_to(config.tail, config.head).to_degrees() - s.start_deg - s.span_deg,
     );
     let target = config.sector_mut(1 - source);
     target.hinge = reflected;
@@ -103,7 +106,7 @@ pub fn edit_sector(config: &mut Config, index: usize, sector: Sector) -> Result<
 }
 fn move_body_anchor(config: &mut Config, handle: Handle, p: Point) {
     let old_center = center(config);
-    let old_angle = config.tail.angle_to(config.head);
+    let old_angle = angle_to(config.tail, config.head);
     match handle {
         Handle::Head => config.head = p,
         Handle::Tail => config.tail = p,
@@ -113,8 +116,8 @@ fn move_body_anchor(config: &mut Config, handle: Handle, p: Point) {
         return;
     }
     let new_center = center(config);
-    let rotation = config.tail.angle_to(config.head) - old_angle;
-    let (sin, cos) = rotation.sin_cos();
+    let rotation = angle_to(config.tail, config.head) - old_angle;
+    let (sin, cos) = sin_cos_f32(rotation);
     for i in 0..4 {
         let s = config.sector_mut(i);
         let x = s.hinge.x - old_center.x;
@@ -171,18 +174,16 @@ pub fn move_handle(config: &mut Config, handle: Handle, p: Point) -> Result<()> 
         Handle::Hinge(i) => next.sector_mut(i).hinge = p,
         Handle::Inner(i) => {
             let s = next.sector_mut(i);
-            s.inner_radius = s.hinge.distance(p).clamp(0.0, s.outer_radius - 2.0);
+            s.inner_radius = distance(s.hinge, p).clamp(0.0, s.outer_radius - 2.0);
         }
         Handle::Outer(i) => {
             let s = next.sector_mut(i);
-            s.outer_radius = s
-                .hinge
-                .distance(p)
-                .clamp(s.inner_radius + 2.0, (w as f32).hypot(h as f32));
+            s.outer_radius =
+                distance(s.hinge, p).clamp(s.inner_radius + 2.0, hypot_f32(w as f32, h as f32));
         }
         Handle::Start(i) | Handle::End(i) => {
             let s = next.sector_mut(i);
-            let a = s.hinge.angle_to(p).to_degrees();
+            let a = angle_to(s.hinge, p).to_degrees();
             let end = s.start_deg + s.span_deg;
             if matches!(handle, Handle::Start(_)) {
                 let unwrapped = a + 360.0 * ((s.start_deg - a) / 360.0).round();
@@ -193,10 +194,8 @@ pub fn move_handle(config: &mut Config, handle: Handle, p: Point) -> Result<()> 
                 s.span_deg = (unwrapped - s.start_deg).clamp(5.0, 355.0);
             }
             // Corner controls have two degrees of freedom, as in Kinefly.
-            s.outer_radius = s
-                .hinge
-                .distance(p)
-                .clamp(s.inner_radius + 2.0, (w as f32).hypot(h as f32));
+            s.outer_radius =
+                distance(s.hinge, p).clamp(s.inner_radius + 2.0, hypot_f32(w as f32, h as f32));
         }
     }
     if let Some(wing) = handle.wing()
