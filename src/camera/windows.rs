@@ -25,7 +25,7 @@ struct DevPropKey {
 }
 
 // DEVPKEY_Device_LocationPaths: {a45c254e-df1c-4efd-8020-67d146a850e0}, 37
-const DEVPKEY_DEVICE_LOCATION_PATHS: DevPropKey = DevPropKey {
+static DEVPKEY_DEVICE_LOCATION_PATHS: DevPropKey = DevPropKey {
     fmtid: Guid {
         data1: 0xa45c_254e,
         data2: 0xdf1c,
