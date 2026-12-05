@@ -285,11 +285,13 @@ impl Server {
             ..SharedUiState::default()
         }));
         let (tx, calls) = mpsc::sync_channel(32);
+        let (conn_tx, conn_rx) = mpsc::sync_channel::<TcpStream>(32);
+        let conn_rx = Arc::new(Mutex::new(conn_rx));
         let stop = Arc::new(AtomicBool::new(false));
         let shared_receipt = Arc::new(Mutex::new(receipt));
-        let mut workers = Vec::with_capacity(WORKER_COUNT);
+        let mut workers = Vec::with_capacity(WORKER_COUNT + 1);
         for index in 0..WORKER_COUNT {
-            let listener = listener.try_clone().context("Clone MCP listener")?;
+            let conn_rx = conn_rx.clone();
             let tx = tx.clone();
             let ui = ui.clone();
             let stop = stop.clone();
@@ -299,7 +301,7 @@ impl Server {
                 .name(format!("rekkefly-mcp-{index}"))
                 .spawn(move || {
                     worker_loop(
-                        listener,
+                        &conn_rx,
                         local_addr,
                         &token,
                         &tx,
@@ -310,6 +312,16 @@ impl Server {
                 })
                 .context("Spawn MCP HTTP worker")?;
             workers.push(handle);
+        }
+        {
+            let stop = stop.clone();
+            let acceptor = thread::Builder::new()
+                .name("rekkefly-mcp-accept".into())
+                .spawn(move || {
+                    acceptor_loop(listener, conn_tx, &stop);
+                })
+                .context("Spawn MCP HTTP acceptor")?;
+            workers.push(acceptor);
         }
 
         Ok(Self {
@@ -370,10 +382,14 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::SeqCst);
         if let Some(path) = self.receipt_path.take() {
             remove_owned_receipt(&path, &self.receipt.lock().unwrap());
         }
+        let _ = TcpStream::connect_timeout(
+            &connect_socket_addr(self.local_addr),
+            Duration::from_millis(50),
+        );
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -752,8 +768,33 @@ fn remove_owned_receipt(path: &Path, expected: &EndpointReceipt) {
     }
 }
 
+fn acceptor_loop(listener: TcpListener, conn_tx: SyncSender<TcpStream>, stop: &AtomicBool) {
+    let _ = listener.set_nonblocking(true);
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _peer)) => {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+                if conn_tx.send(stream).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) if stop.load(Ordering::Acquire) => break,
+            Err(_) => thread::sleep(Duration::from_millis(15)),
+        }
+    }
+}
+
 fn worker_loop(
-    listener: TcpListener,
+    conn_rx: &Mutex<Receiver<TcpStream>>,
     bound: SocketAddr,
     token: &str,
     tx: &SyncSender<ExecuteCall>,
@@ -761,21 +802,20 @@ fn worker_loop(
     wake: Option<&(dyn Fn() + Send + Sync)>,
     stop: &AtomicBool,
 ) {
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((mut stream, _peer)) => {
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-                let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-                let _ = handle_connection(&mut stream, bound, token, tx, ui, wake);
-            }
-            Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Err(_) if stop.load(Ordering::Relaxed) => break,
-            Err(_) => thread::sleep(Duration::from_millis(20)),
+    loop {
+        let stream = {
+            let Ok(guard) = conn_rx.lock() else {
+                break;
+            };
+            guard.recv()
+        };
+        let Ok(mut stream) = stream else {
+            break;
+        };
+        if stop.load(Ordering::Acquire) {
+            break;
         }
+        let _ = handle_connection(&mut stream, bound, token, tx, ui, wake);
     }
 }
 

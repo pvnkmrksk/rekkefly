@@ -129,9 +129,7 @@ pub(super) fn query_pnp_identity(symlink: &str) -> UsbIdentity {
     };
     let devinst = locate_devinst(&parsed.device_instance_id);
     let parent_devinst = devinst.and_then(|child| {
-        if parsed.mi.is_none() {
-            return None;
-        }
+        parsed.mi?;
         let mut parent: u32 = 0;
         // SAFETY: Valid child DEVINST queried for its USB composite parent node.
         let cr = unsafe { CM_Get_Parent(&raw mut parent, child, 0) };
