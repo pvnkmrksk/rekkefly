@@ -145,6 +145,155 @@ fn missing_camera_falls_back_to_a_sample_only_when_allowed() {
     assert!(!state.recording.active);
     engine.wait();
 }
+
+#[test]
+fn camera_fallback_closes_zmq_port_and_emits_zero_udp_or_jsonl_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut config = Config::default();
+    config.source = camera_source(&config, "/nonexistent/rekkefly-test-camera");
+    config.output.enabled = true;
+    config.output.bind = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    config.output.target = receiver.local_addr().unwrap().to_string();
+    config.output.zmq_enabled = true;
+    config.output.zmq_bind = format!("tcp://127.0.0.1:{port}");
+    let jsonl = dir.path().join("measurements.jsonl");
+    config.output.jsonl_path = jsonl.to_string_lossy().into_owned();
+
+    let engine = Engine::start_with(
+        config,
+        dir.path().join("rig.toml"),
+        StartOptions {
+            fallback: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let state = wait(&engine, |s| s.frames >= 5);
+    assert!(state.error.is_none(), "{:?}", state.error);
+    assert!(state.fallback.is_some());
+    assert!(state.source_fallback);
+    assert_eq!(state.source_kind, "video");
+    assert_eq!(state.zmq_subscribers, 0);
+
+    // Zero UDP frames, zero JSONL bytes, and the ZMQ TCP port is completely released.
+    assert!(receiver.recv(&mut [0u8; 1024]).is_err());
+    assert!(
+        !jsonl.exists() || std::fs::read(&jsonl).unwrap().is_empty(),
+        "fallback sample must never write measurements to JSONL"
+    );
+    let rebound = std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("fallback sample must close its ZMQ TCP listener");
+    drop(rebound);
+    engine.wait();
+}
+
+#[test]
+fn retry_camera_exits_sample_fallback_and_reenables_outputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    receiver
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut config = Config::default();
+    config.source = camera_source(&config, "usb:0c45:6366:SN777:video:0");
+    config.output.enabled = true;
+    config.output.bind = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    config.output.target = receiver.local_addr().unwrap().to_string();
+    config.output.zmq_enabled = true;
+    config.output.zmq_bind = format!("tcp://127.0.0.1:{port}");
+    let jsonl = dir.path().join("retry-measurements.jsonl");
+    config.output.jsonl_path = jsonl.to_string_lossy().into_owned();
+
+    let mut attempts = 0usize;
+    let engine = Engine::start_with_retry_opener(
+        config,
+        dir.path().join("rig.toml"),
+        StartOptions {
+            fallback: true,
+            ..Default::default()
+        },
+        move |cfg, _, _| {
+            attempts += 1;
+            if attempts == 1 {
+                anyhow::bail!("camera unplugged at startup");
+            }
+            let (w, h, fps) = cfg.source.dimensions();
+            Ok(rekkefly::source::Opened {
+                source: Box::new(rekkefly::source::DemoSource::new(w, h, fps, 4.0)),
+                description:
+                    "Mock Camera (usb:0c45:6366:SN777:video:0) (usb-port:0000:00:14.0:2:video:0)"
+                        .into(),
+            })
+        },
+    )
+    .unwrap();
+
+    let fallback_state = wait(&engine, |s| s.frames >= 3);
+    assert!(fallback_state.source_fallback);
+    assert!(receiver.recv(&mut [0u8; 1024]).is_err());
+    let rebound = std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("ZMQ port closed during sample fallback");
+    drop(rebound);
+
+    let before_retry = fallback_state.frames;
+    engine.retry_camera().unwrap();
+    let live_state = wait(&engine, |s| {
+        !s.source_fallback && s.frames >= before_retry + 3
+    });
+    assert!(live_state.fallback.is_none());
+    assert!(!live_state.source_fallback);
+    assert_eq!(live_state.source_kind, "camera");
+    assert_eq!(live_state.camera_serial.as_deref(), Some("SN777"));
+    assert_eq!(
+        live_state.camera_hardware_id.as_deref(),
+        Some("usb:0c45:6366:SN777:video:0")
+    );
+    assert_eq!(
+        live_state.camera_port_id.as_deref(),
+        Some("usb-port:0000:00:14.0:2:video:0")
+    );
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "ZMQ publisher must be bound again after retry_camera succeeds"
+    );
+
+    receiver
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut buf = [0u8; 8192];
+    let n = receiver
+        .recv(&mut buf)
+        .expect("UDP telemetry must resume after retry_camera");
+    let m: rekkefly::tracker::Measurement = serde_json::from_slice(&buf[..n]).unwrap();
+    assert_eq!(m.instance, "rig-a");
+
+    engine.wait();
+    let logged = std::fs::read_to_string(&jsonl).unwrap();
+    assert!(!logged.lines().collect::<Vec<_>>().is_empty());
+}
 #[test]
 fn a_busy_output_port_turns_outputs_off_in_the_gui_but_fails_headless() {
     let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

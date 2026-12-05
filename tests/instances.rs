@@ -344,3 +344,238 @@ fn experiment_mailbox_stops_only_its_take_and_proves_finalization() {
         status["recording"]["finalized"] == true
     });
 }
+
+#[test]
+fn recording_metadata_sync_sidecars_and_extended_live_commands_work_end_to_end() {
+    use rekkefly::{
+        avi::AviReader,
+        engine::{StartOptions, control_command},
+        frame::{GrayFrame, unix_ns},
+        source::{FramePoll, FrameSource, Opened},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    };
+
+    struct GapCamera {
+        width: u32,
+        height: u32,
+        next_seq: Arc<AtomicU64>,
+    }
+    impl FrameSource for GapCamera {
+        fn next_frame(&mut self, _: &AtomicBool) -> anyhow::Result<Option<GrayFrame>> {
+            unreachable!("camera source uses poll_frame")
+        }
+        fn poll_frame(&mut self, _: &AtomicBool) -> anyhow::Result<FramePoll> {
+            std::thread::sleep(Duration::from_millis(5));
+            let raw_idx = self.next_seq.fetch_add(1, Ordering::Relaxed);
+            // Introduce a 2-frame sequence jump after frame 1 (0, 1, 4, 5, ...).
+            let seq = if raw_idx >= 2 { raw_idx + 2 } else { raw_idx };
+            let pixels = vec![120u8; (self.width * self.height) as usize];
+            Ok(FramePoll::Frame(
+                GrayFrame::new(self.width, self.height, pixels, unix_ns(), seq).unwrap(),
+            ))
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = Config::demo();
+    config.output.enabled = false;
+    config.output.zmq_enabled = false;
+    let (width, height, fps) = config.source.dimensions();
+    config.source = rekkefly::config::SourceConfig::Camera {
+        device: "usb:0c45:6366:M01:video:0".into(),
+        width,
+        height,
+        fps,
+    };
+
+    let seq_counter = Arc::new(AtomicU64::new(0));
+    let counter_clone = seq_counter.clone();
+    let engine = Engine::start_with_retry_opener(
+        config,
+        temp.path().join("rig.toml"),
+        StartOptions::default(),
+        move |_, _, _| {
+            Ok(Opened {
+                source: Box::new(GapCamera {
+                    width,
+                    height,
+                    next_seq: counter_clone.clone(),
+                }),
+                description: "Gap Camera (usb:0c45:6366:M01:video:0) (usb-port:1-3:video:0)".into(),
+            })
+        },
+    )
+    .unwrap();
+
+    let wait_state = |pred: &dyn Fn(&rekkefly::engine::State) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = engine.state();
+            assert!(s.error.is_none(), "{:?}", s.error);
+            if pred(&s) {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "timeout: {}", s.message);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    wait_state(&|s| s.frames >= 4 && s.frames_skipped >= 2 && s.latest.is_some());
+    let status = control_command(&engine, "status", &json!({})).unwrap();
+    assert_eq!(status["queued"], false);
+    assert_eq!(status["source_kind"], "camera");
+    assert_eq!(status["source_fallback"], false);
+    assert_eq!(status["camera_serial"], "M01");
+    assert_eq!(status["camera_hardware_id"], "usb:0c45:6366:M01:video:0");
+    assert_eq!(status["camera_port_id"], "usb-port:1-3:video:0");
+    assert_eq!(status["frames_skipped"], 2);
+    assert_eq!(status["session_id"].as_str().unwrap().len(), 32);
+
+    // Stepping while unpaused is rejected; pause + step advances exactly 1 frame.
+    assert!(control_command(&engine, "step", &json!({})).is_err());
+    control_command(&engine, "pause", &json!({})).unwrap();
+    let paused = wait_state(&|s| s.paused);
+    std::thread::sleep(Duration::from_millis(25));
+    let paused_frames = engine.state().frames;
+    assert_eq!(paused_frames, paused.frames);
+    control_command(&engine, "step", &json!({})).unwrap();
+    let stepped = wait_state(&|s| s.frames == paused_frames + 1);
+    assert!(stepped.paused);
+
+    // RFC 7386 merge patch via set_config validates before applying.
+    assert!(control_command(&engine, "set_config", &json!({"preview_fps": 0})).is_err());
+    assert!(control_command(&engine, "set_config", &json!({"unknown_key": 1})).is_err());
+    control_command(
+        &engine,
+        "set_config",
+        &json!({"preview_fps": 25, "tracking": {"right": {"threshold": 0.42}}}),
+    )
+    .unwrap();
+    assert_eq!(engine.config().preview_fps, 25);
+    assert!((engine.config().tracking.right.threshold - 0.42).abs() < 1e-6);
+
+    // Snapshot returns latest angles, edges, frame_number, and optional JPEG base64.
+    let snap = control_command(&engine, "snapshot", &json!({"width": 320})).unwrap();
+    assert_eq!(snap["queued"], false);
+    assert_eq!(snap["width"], 320);
+    assert!(snap["frame_number"].is_u64());
+    assert!(snap["angles_deg"].is_object());
+    assert!(snap["edges_deg"].is_object());
+    assert!(
+        snap["image_jpeg_base64"]
+            .as_str()
+            .is_some_and(|b64| b64.len() > 100)
+    );
+    let snap_no_img =
+        control_command(&engine, "snapshot", &json!({"include_image": false})).unwrap();
+    assert!(snap_no_img["image_jpeg_base64"].is_null());
+
+    // Resume and verify >32 metadata tags are rejected.
+    control_command(&engine, "start", &json!({})).unwrap();
+    wait_state(&|s| !s.paused);
+    let mut overflow_tags = serde_json::Map::new();
+    for i in 0..33 {
+        overflow_tags.insert(format!("tag_{i}"), json!("x"));
+    }
+    assert!(
+        control_command(
+            &engine,
+            "record_start",
+            &json!({
+                "directory": temp.path().join("bad-take"),
+                "recording_metadata": { "tags": overflow_tags }
+            }),
+        )
+        .is_err()
+    );
+
+    // Record a PNG take with full MATREX VR metadata and lifecycle events.
+    let take_root = temp.path().join("png-take");
+    control_command(
+        &engine,
+        "record_start",
+        &json!({
+            "directory": take_root,
+            "record_options": { "raw": true, "debug": false },
+            "recording_tuning": { "encoding": "png" },
+            "recording_metadata": {
+                "experiment_id": "exp-sync",
+                "trial_id": "trial-03",
+                "trigger_id": "trig-abc",
+                "trigger_unix_ns": "1700000000999888777",
+                "tags": { "rig": "VR1", "stimulus": "looming" }
+            }
+        }),
+    )
+    .unwrap();
+    let rec_state = wait_state(&|s| s.recording.active && s.recording.accepted >= 2);
+    let rec_status = control_command(&engine, "status", &json!({})).unwrap();
+    assert_eq!(rec_status["recording"]["metadata"]["trial_id"], "trial-03");
+    let take_dir = rec_state.recording.directory.clone().unwrap();
+
+    control_command(&engine, "pause", &json!({})).unwrap();
+    wait_state(&|s| s.paused && s.recording.capture_pause_count == 1);
+    control_command(&engine, "start", &json!({})).unwrap();
+    wait_state(&|s| !s.paused);
+
+    let stop_id = "abcdef0123456789abcdef0123456789";
+    control_command(
+        &engine,
+        "record_stop",
+        &json!({
+            "expected_directory": take_root,
+            "stop_request_id": stop_id
+        }),
+    )
+    .unwrap();
+    wait_state(&|s| s.recording.finalized);
+
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(take_dir.join("recording.json")).unwrap()).unwrap();
+    assert_eq!(manifest["schema_version"], 1);
+    assert_eq!(manifest["rekkefly_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(manifest["session_id"], engine.session_id());
+    assert_eq!(manifest["source_kind"], "camera");
+    assert_eq!(manifest["camera_serial"], "M01");
+    assert_eq!(manifest["camera_hardware_id"], "usb:0c45:6366:M01:video:0");
+    assert_eq!(manifest["camera_port_id"], "usb-port:1-3:video:0");
+    assert_eq!(manifest["format"], "png");
+    assert!(manifest["clock_anchor"]["started_unix_ns"].is_u64());
+    assert!(
+        manifest["clock_anchor"]["started_instant_debug"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(manifest["recording_metadata"]["experiment_id"], "exp-sync");
+    assert_eq!(
+        manifest["recording_metadata"]["trigger_unix_ns"],
+        1_700_000_000_999_888_777u64
+    );
+    assert_eq!(manifest["recording_metadata"]["tags"]["rig"], "VR1");
+
+    let events: Vec<Value> = fs::read_to_string(take_dir.join("recording-events.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let event_names: Vec<&str> = events
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        event_names,
+        vec!["start", "source", "pause", "resume", "stop"]
+    );
+    for (idx, event) in events.iter().enumerate() {
+        assert_eq!(event["seq"], idx as u64);
+        assert!(event["unix_ns"].is_u64());
+        assert!(event["elapsed_ns"].is_u64());
+    }
+
+    let reader = AviReader::open(&take_dir.join("video-0000.avi")).unwrap();
+    assert!(reader.info().frames >= 2);
+    engine.wait();
+}

@@ -86,6 +86,31 @@ impl KineflyMessage {
             self.frame_number
         )
     }
+
+    /// Extends the Kinefly wire JSON with additive source-provenance and session
+    /// fields expected by MATREX VR's `TrackerWireDecoder` while keeping the
+    /// original eight keys in the exact bridge order.
+    pub fn to_json_with_provenance(
+        &self,
+        source_kind: &str,
+        source_fallback: bool,
+        session_id: Option<&str>,
+    ) -> String {
+        let mut out = self.to_json();
+        out.pop();
+        let kind = serde_json::to_string(source_kind).unwrap_or_else(|_| "\"unknown\"".into());
+        out.push_str(", \"source_kind\": ");
+        out.push_str(&kind);
+        out.push_str(", \"source_fallback\": ");
+        out.push_str(if source_fallback { "true" } else { "false" });
+        if let Some(session_id) = session_id {
+            let sid = serde_json::to_string(session_id).unwrap_or_else(|_| "\"\"".into());
+            out.push_str(", \"session_id\": ");
+            out.push_str(&sid);
+        }
+        out.push('}');
+        out
+    }
 }
 
 /// A float as Python's `repr` (and so `json.dumps`) writes it: the shortest
@@ -195,10 +220,18 @@ struct Shared {
     stop: AtomicBool,
 }
 
+#[derive(Clone, Debug)]
+struct Provenance {
+    source_kind: String,
+    source_fallback: bool,
+    session_id: Option<String>,
+}
+
 pub struct ZmqPublisher {
     shared: Arc<Shared>,
     acceptor: Option<JoinHandle<()>>,
     address: SocketAddr,
+    provenance: Option<Provenance>,
     /// Messages a subscriber missed because it fell behind.
     pub dropped: u64,
 }
@@ -228,15 +261,42 @@ impl ZmqPublisher {
             shared,
             acceptor: Some(acceptor),
             address,
+            provenance: None,
             dropped: 0,
         })
+    }
+    /// Attach source-provenance and session fields to subsequent wire frames.
+    pub fn set_provenance(
+        &mut self,
+        source_kind: &str,
+        source_fallback: bool,
+        session_id: Option<&str>,
+    ) {
+        self.provenance = Some(Provenance {
+            source_kind: source_kind.to_owned(),
+            source_fallback,
+            session_id: session_id.map(str::to_owned),
+        });
+    }
+    /// Clear source-provenance metadata, reverting to the 8-field Kinefly wire JSON.
+    pub fn clear_provenance(&mut self) {
+        self.provenance = None;
     }
     /// Where the publisher listens (the port, when bound to port 0 in tests).
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }
     pub fn send(&mut self, measurement: &Measurement) -> Result<()> {
-        self.send_bytes(KineflyMessage::from(measurement).to_json().into_bytes());
+        let message = KineflyMessage::from(measurement);
+        let json = match &self.provenance {
+            Some(p) => message.to_json_with_provenance(
+                &p.source_kind,
+                p.source_fallback,
+                p.session_id.as_deref(),
+            ),
+            None => message.to_json(),
+        };
+        self.send_bytes(json.into_bytes());
         Ok(())
     }
     /// Queues one message for every subscriber whose topics match; never blocks.
@@ -673,6 +733,36 @@ mod tests {
         );
         let parsed: KineflyMessage = serde_json::from_str(&m.to_json()).unwrap();
         assert_eq!(parsed, m);
+    }
+    #[test]
+    fn provenance_extends_bridge_json_additively() {
+        let m = KineflyMessage {
+            x: 0.25,
+            y: -0.5,
+            z: 0.0,
+            yaw: 0.75,
+            pitch: 0.0,
+            roll: 0.0,
+            frame_number: 77,
+            timestamp_unix: 1700000000.125,
+        };
+        let sid = "0123456789abcdef0123456789abcdef";
+        let with_prov = m.to_json_with_provenance("camera", false, Some(sid));
+        assert!(with_prov.starts_with(
+            r#"{"timestamp_unix": 1700000000.125, "pitch": 0.0, "y": -0.5, "x": 0.25, "yaw": 0.75, "z": 0.0, "roll": 0.0, "frame_number": 77, "#
+        ));
+        let parsed: KineflyMessage = serde_json::from_str(&with_prov).unwrap();
+        assert_eq!(parsed, m);
+        let value: serde_json::Value = serde_json::from_str(&with_prov).unwrap();
+        assert_eq!(value["source_kind"], "camera");
+        assert_eq!(value["source_fallback"], false);
+        assert_eq!(value["session_id"], sid);
+
+        let without_sid = m.to_json_with_provenance("demo", true, None);
+        let value2: serde_json::Value = serde_json::from_str(&without_sid).unwrap();
+        assert_eq!(value2["source_kind"], "demo");
+        assert_eq!(value2["source_fallback"], true);
+        assert!(value2.get("session_id").is_none());
     }
     #[test]
     fn endpoints_are_parsed_like_libzmq() {

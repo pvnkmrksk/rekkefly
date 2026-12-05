@@ -269,3 +269,64 @@ fn finishing_closes_subscribers_that_never_finish_the_handshake() {
     p.finish().unwrap();
     assert!(start.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn engine_zmq_emits_source_provenance_and_session_id_while_preserving_legacy_fields() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut config = Config::demo();
+    config.output.enabled = false;
+    config.output.zmq_enabled = true;
+    config.output.zmq_bind = format!("tcp://127.0.0.1:{port}");
+
+    let engine =
+        rekkefly::engine::Engine::start(config, std::path::PathBuf::from("unused-zmq.toml"), None)
+            .unwrap();
+    let sid = engine.session_id().to_owned();
+    assert_eq!(sid.len(), 32);
+    assert!(
+        sid.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let mut subscriber = zeromq::SubSocket::new();
+        subscriber
+            .connect(&format!("tcp://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        subscriber.subscribe("").await.unwrap();
+
+        let got = tokio::time::timeout(Duration::from_secs(5), subscriber.recv())
+            .await
+            .expect("engine ZMQ frame should arrive")
+            .unwrap();
+        let bytes = got.get(0).unwrap();
+        assert!(
+            bytes.starts_with(br#"{"timestamp_unix": "#),
+            "legacy Python 2.7 prefix must remain first: {bytes:?}"
+        );
+        // Legacy KineflyMessage deserialization still succeeds cleanly.
+        let legacy: KineflyMessage = serde_json::from_slice(bytes).unwrap();
+        assert!(legacy.timestamp_unix > 0.0);
+
+        let wire: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(wire["source_kind"], "demo");
+        assert_eq!(wire["source_fallback"], false);
+        assert_eq!(wire["session_id"], sid);
+        assert_eq!(wire["frame_number"], legacy.frame_number);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while engine.state().zmq_subscribers == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(engine.state().zmq_subscribers >= 1);
+    });
+    engine.wait();
+}
