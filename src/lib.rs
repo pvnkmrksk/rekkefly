@@ -3,6 +3,7 @@ pub mod avi;
 pub mod camera;
 pub mod clip;
 pub mod config;
+pub mod control;
 pub mod engine;
 pub mod frame;
 pub mod geometry;

@@ -1,21 +1,27 @@
 //! A Model Context Protocol server on stdin and stdout, so AI agents and
 //! other automation can drive Rekkefly: find cameras, read and edit rig
-//! configs, run rigs headless, read live wing angles, look at what the
-//! tracker sees, record, and track or cut videos.
+//! configs, inspect and control live GUI windows as well as headless rigs,
+//! read live wing angles, look at what the tracker sees, record takes with
+//! finalization verification, and track, evaluate or cut videos.
 //!
 //! Newline-delimited JSON-RPC 2.0, as the MCP stdio transport specifies.
 //! Only protocol messages go to stdout; logs go to stderr.
 use crate::{
-    analyze::{self, TrackOptions},
-    avi::VideoFormat,
+    analyze::{self, Accumulator, AngleStats, Timing, TrackOptions},
+    avi::{self, AviReader, VideoFormat},
     clip::{self, ClipOptions},
-    config::{Config, Method, Overrides, SourceConfig, camera_source},
+    config::{
+        Config, Method, Overrides, PrimaryEdge, Sector, SourceConfig, atomic_write, camera_source,
+    },
+    control::{self, EndpointReceipt},
     engine::{Engine, StartOptions, State},
+    frame::{self, GrayFrame},
     lock::ConfigLock,
     overlay,
     rigs::RigSet,
     source,
-    tracker::Measurement,
+    synth::{Scene, SceneOptions},
+    tracker::{Measurement, PartState, Tracker},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::{Map, Value, json};
@@ -29,13 +35,15 @@ use std::{
 /// Newest first. The newest is offered when a client asks for another.
 pub const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const INSTRUCTIONS: &str = "Rekkefly tracks the wing angles of tethered insects \
-(the new Kinefly). Typical session: list_cameras and list_configs; start_rig with a \
-config (or a camera device, a video or demo); snapshot to see the frame with the \
-tracking overlay and check the markers; update_config to move them (image pixels; \
-sector angles are image degrees clockwise from +x); rig_status for live angles and \
-measure for statistics over a trial; record; stop_rig. Offline: track_video summarises a whole video, snapshot with \
-`video` shows any frame. Wing angles are 0 perpendicular to the body axis and \
-positive toward the head; left minus right (L−R) is the usual steering signal.";
+(the new Kinefly). Typical session: list_cameras, list_configs and list_instances; \
+start_rig (headless) or connect directly to any running GUI window by its rig label; \
+snapshot (with optional include_profiles) to inspect sectors, detected edges and angular \
+profiles; update_config to adjust markers or detector parameters live; control_rig for \
+pause/resume/step/window_layout; gui_inspect for live GUI surfaces, PNG screenshots and \
+UI input; rig_status for live angles and measure for trial statistics; record with \
+finalization verification; stop_rig. Offline: track_video, evaluate_tracking and clip_video. \
+Wing angles are 0 perpendicular to the body axis and positive toward the head; \
+left minus right (L−R) is the usual steering signal.";
 
 struct Rig {
     engine: Engine,
@@ -46,23 +54,28 @@ struct Rig {
     started: Instant,
     _lock: ConfigLock,
 }
+
 pub struct Server {
     /// Where config names without a folder are looked up.
     directory: PathBuf,
+    /// Optional explicit directory for live GUI receipt discovery (used by tests).
+    discovery_directory: Option<PathBuf>,
     rigs: BTreeMap<String, Rig>,
 }
-/// What a tool returns: JSON for the caller, optionally an image to look at.
+
+/// What a tool returns: JSON for the caller, optionally an image (`mimeType`, bytes).
 struct Output {
     value: Value,
-    image: Option<Vec<u8>>,
+    image: Option<(&'static str, Vec<u8>)>,
 }
+
 impl From<Value> for Output {
     fn from(value: Value) -> Self {
         Self { value, image: None }
     }
 }
 
-/// Serve until stdin closes, then stop every rig cleanly.
+/// Serve until stdin closes, then stop every headless rig started here cleanly.
 pub fn serve(input: impl BufRead, mut output: impl Write, directory: PathBuf) -> Result<()> {
     let mut server = Server::new(directory);
     for line in input.lines() {
@@ -79,16 +92,28 @@ pub fn serve(input: impl BufRead, mut output: impl Write, directory: PathBuf) ->
     server.stop_all();
     Ok(())
 }
+
 fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message.into()}})
 }
+
 impl Server {
     pub fn new(directory: PathBuf) -> Self {
         Self {
             directory,
+            discovery_directory: None,
             rigs: BTreeMap::new(),
         }
     }
+
+    pub fn with_discovery_directory(directory: PathBuf, discovery_directory: PathBuf) -> Self {
+        Self {
+            directory,
+            discovery_directory: Some(discovery_directory),
+            rigs: BTreeMap::new(),
+        }
+    }
+
     /// One JSON-RPC message or batch in, the reply out (none for notifications).
     pub fn handle_line(&mut self, line: &str) -> Option<Value> {
         match serde_json::from_str::<Value>(line) {
@@ -101,6 +126,7 @@ impl Server {
             Err(e) => Some(error(Value::Null, -32700, format!("Parse error: {e}"))),
         }
     }
+
     fn handle(&mut self, message: Value) -> Option<Value> {
         let Value::Object(message) = message else {
             return Some(error(Value::Null, -32600, "Invalid request"));
@@ -115,17 +141,18 @@ impl Server {
         let result = match method {
             "initialize" => Ok(self.initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
+            "tools/list" => Ok(json!({ "tools": tools() })),
             "tools/call" => self.call(&params),
-            "resources/list" => Ok(json!({"resources": []})),
-            "prompts/list" => Ok(json!({"prompts": []})),
+            "resources/list" => Ok(json!({ "resources": [] })),
+            "prompts/list" => Ok(json!({ "prompts": [] })),
             _ => return Some(error(id, -32601, format!("Method not found: {method}"))),
         };
         Some(match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(e) => error(id, -32602, format!("{e:#}")),
         })
     }
+
     fn initialize(&self, params: &Value) -> Value {
         let requested = params.get("protocolVersion").and_then(Value::as_str);
         let version = requested
@@ -133,7 +160,7 @@ impl Server {
             .unwrap_or(PROTOCOL_VERSIONS[0]);
         json!({
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": false}},
+            "capabilities": { "tools": { "listChanged": false } },
             "serverInfo": {
                 "name": "rekkefly",
                 "title": "Rekkefly",
@@ -142,6 +169,7 @@ impl Server {
             "instructions": INSTRUCTIONS,
         })
     }
+
     /// `tools/call`: unknown tools and arguments are protocol errors; a tool
     /// that fails reports `isError` so the agent can read why and retry.
     fn call(&mut self, params: &Value) -> Result<Value> {
@@ -170,17 +198,21 @@ impl Server {
         let result = match name {
             "list_cameras" => self.list_cameras(),
             "list_configs" => self.list_configs(),
+            "list_instances" => self.list_instances(),
             "get_config" => self.get_config(&args),
             "update_config" => self.update_config(&args),
             "start_rig" => self.start_rig(&args),
             "launch_rigs" => self.launch_rigs(&args),
             "rig_status" => self.rig_status(&args),
+            "control_rig" => self.control_rig(&args),
+            "gui_inspect" => self.gui_inspect(&args),
             "measure" => self.measure(&args),
             "stop_rig" => self.stop_rig(&args),
             "record" => self.record(&args),
             "save_background" => self.save_background(&args),
             "snapshot" => self.snapshot(&args),
             "track_video" => self.track_video(&args),
+            "evaluate_tracking" => self.evaluate_tracking(&args),
             "clip_video" => self.clip_video(&args),
             "benchmark" => self.benchmark(&args),
             _ => unreachable!("every listed tool is handled"),
@@ -188,29 +220,64 @@ impl Server {
         Ok(match result {
             Ok(Output { value, image }) => {
                 let mut content = Vec::new();
-                if let Some(jpeg) = image {
+                if let Some((mime, bytes)) = image {
                     content.push(json!({
                         "type": "image",
-                        "mimeType": "image/jpeg",
-                        "data": base64(&jpeg),
+                        "mimeType": mime,
+                        "data": base64(&bytes),
                     }));
                 }
                 content.push(json!({
                     "type": "text",
                     "text": serde_json::to_string_pretty(&value)?,
                 }));
-                let mut result = json!({"content": content, "isError": false});
+                let mut result = json!({ "content": content, "isError": false });
                 if value.is_object() {
                     result["structuredContent"] = value;
                 }
                 result
             }
             Err(e) => json!({
-                "content": [{"type": "text", "text": format!("{e:#}")}],
+                "content": [{ "type": "text", "text": format!("{e:#}") }],
                 "isError": true,
             }),
         })
     }
+
+    fn discover_external(&self) -> Vec<EndpointReceipt> {
+        match &self.discovery_directory {
+            Some(dir) => control::discover_instances_in(dir),
+            None => control::discover_instances(),
+        }
+    }
+
+    fn find_external_by_rig(&self, name: &str) -> Option<EndpointReceipt> {
+        let external = self.discover_external();
+        external
+            .iter()
+            .find(|r| r.instance == name)
+            .or_else(|| {
+                external.iter().find(|r| {
+                    r.config_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem == name)
+                })
+            })
+            .cloned()
+    }
+
+    fn find_external_by_path(&self, path: &Path) -> Option<EndpointReceipt> {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        self.discover_external().into_iter().find(|r| {
+            let rp = r
+                .config_path
+                .canonicalize()
+                .unwrap_or_else(|_| r.config_path.clone());
+            rp == canonical || r.config_path == path
+        })
+    }
+
     /// A config name in the config folder, or a path.
     fn config_path(&self, name: &str) -> PathBuf {
         let path = Path::new(name);
@@ -224,31 +291,56 @@ impl Server {
         };
         self.directory.join(file)
     }
+
     fn rig(&self, args: &Map<String, Value>) -> Result<(&String, &Rig)> {
         let name = text(args, "rig")?.context("rig is required (see rig_status)")?;
         self.rigs.get_key_value(&name).ok_or_else(|| {
             anyhow!(
                 "No rig {name:?} is running here. Running: {}",
-                self.running()
+                self.running_summary()
             )
         })
     }
-    fn running(&self) -> String {
-        if self.rigs.is_empty() {
+
+    fn running_summary(&self) -> String {
+        let mut names: Vec<String> = self.rigs.keys().cloned().collect();
+        for ext in self.discover_external() {
+            names.push(format!("{} (GUI PID {})", ext.instance, ext.pid));
+        }
+        if names.is_empty() {
             "none".into()
         } else {
-            self.rigs.keys().cloned().collect::<Vec<_>>().join(", ")
+            names.join(", ")
         }
     }
+
     fn list_cameras(&self) -> Result<Output> {
-        let cameras = source::list_cameras()?;
+        let entries = crate::camera::list()?;
+        let cameras: Vec<String> = entries.iter().map(ToString::to_string).collect();
+        let devices: Vec<Value> = entries
+            .iter()
+            .map(|c| {
+                json!({
+                    "position": c.position,
+                    "name": c.name,
+                    "id": c.id,
+                    "hardware_id": c.hardware_id,
+                    "port_id": c.port_id,
+                    "backend_index": c.backend_index,
+                    "preferred_selector": c.preferred_selector(),
+                })
+            })
+            .collect();
         Ok(json!({
             "cameras": cameras,
-            "hint": "Use a hardware ID, the number before the colon, a device path, or part of the name as `device`.",
+            "devices": devices,
+            "hint": "Use preferred_selector (a persistent hardware ID when available), a hardware/port ID, the number before the colon, a device path, or part of the name as `device`.",
         })
         .into())
     }
+
     fn list_configs(&self) -> Result<Output> {
+        let external = self.discover_external();
         let mut configs = Vec::new();
         let mut manifests = Vec::new();
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&self.directory)
@@ -270,43 +362,126 @@ impl Server {
                 continue;
             }
             let name = path.file_stem().unwrap_or_default().to_string_lossy();
-            let running = self
-                .rigs
-                .iter()
-                .find(|(_, r)| r.path == path)
-                .map(|(k, _)| k);
-            let status = if let Some(rig) = running {
+            let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+            let running_here = self.rigs.iter().find(|(_, r)| {
+                let rp = r.path.canonicalize().unwrap_or_else(|_| r.path.clone());
+                rp == canonical || r.path == path
+            });
+            let live_gui = external.iter().find(|ext| {
+                let ep = ext
+                    .config_path
+                    .canonicalize()
+                    .unwrap_or_else(|_| ext.config_path.clone());
+                ep == canonical || ext.config_path == path
+            });
+            let status = if let Some((rig, _)) = running_here {
                 format!("running here as {rig}")
+            } else if let Some(ext) = live_gui {
+                format!("open in GUI as {} (PID {})", ext.instance, ext.pid)
             } else if matches!(ConfigLock::try_acquire(&path), Ok(None)) {
                 "open in another Rekkefly".into()
             } else {
                 "available".into()
             };
             configs.push(match Config::load(&path) {
-                Ok(c) => json!({
-                    "name": name, "path": path, "instance": c.instance,
-                    "source": source_summary(&c.source),
-                    "zmq": c.output.zmq_enabled.then_some(&c.output.zmq_bind),
-                    "udp": c.output.enabled.then_some(&c.output.target),
-                    "status": status,
-                }),
-                Err(e) => json!({"name": name, "path": path, "error": format!("{e:#}")}),
+                Ok(c) => {
+                    let mut entry = json!({
+                        "name": name,
+                        "path": path,
+                        "instance": c.instance,
+                        "source": source_summary(&c.source),
+                        "zmq": c.output.zmq_enabled.then_some(&c.output.zmq_bind),
+                        "udp": c.output.enabled.then_some(&c.output.target),
+                        "status": status,
+                    });
+                    if let Some(ext) = live_gui {
+                        entry["live_instance"] = json!({
+                            "instance": ext.instance,
+                            "pid": ext.pid,
+                            "url": ext.url,
+                        });
+                    }
+                    entry
+                }
+                Err(e) => json!({ "name": name, "path": path, "error": format!("{e:#}") }),
             });
         }
-        Ok(json!({"directory": self.directory, "configs": configs, "manifests": manifests}).into())
+        Ok(json!({
+            "directory": self.directory,
+            "configs": configs,
+            "manifests": manifests,
+        })
+        .into())
     }
+
+    fn list_instances(&self) -> Result<Output> {
+        let mut instances = Vec::new();
+        for label in self.rigs.keys() {
+            let status = self.status(label);
+            let rig = &self.rigs[label];
+            instances.push(json!({
+                "kind": "headless_mcp",
+                "pid": std::process::id(),
+                "instance": label,
+                "config_path": rig.path,
+                "url": Value::Null,
+                "remote_control": false,
+                "status": status,
+            }));
+        }
+        for receipt in self.discover_external() {
+            let status = control::Client::new(receipt.clone())
+                .execute("status", json!({}))
+                .unwrap_or(Value::Null);
+            instances.push(json!({
+                "kind": "gui",
+                "pid": receipt.pid,
+                "instance": receipt.instance,
+                "config_path": receipt.config_path,
+                "url": receipt.url,
+                "listen_address": receipt.listen_address,
+                "remote_control": receipt.remote_control,
+                "started_unix_ms": receipt.started_unix_ms,
+                "status": status,
+            }));
+        }
+        Ok(json!({ "instances": instances }).into())
+    }
+
     fn get_config(&self, args: &Map<String, Value>) -> Result<Output> {
-        let path = self.config_path(&text(args, "config")?.context("config is required")?);
+        let name = text(args, "config")?.context("config is required")?;
+        let path = self.config_path(&name);
+        if let Some(receipt) = self
+            .find_external_by_path(&path)
+            .or_else(|| self.find_external_by_rig(&name))
+            && let Ok(live) = control::Client::new(receipt).execute("get_config", json!({}))
+        {
+            return Ok(live.into());
+        }
         let config = Config::load(&path)?;
         let toml = std::fs::read_to_string(&path)?;
-        Ok(json!({"path": path, "config": config, "toml": toml}).into())
+        Ok(json!({ "path": path, "config": config, "toml": toml }).into())
     }
+
     fn update_config(&mut self, args: &Map<String, Value>) -> Result<Output> {
-        let path = self.config_path(&text(args, "config")?.context("config is required")?);
+        let config_arg = text(args, "config")?.context("config is required")?;
+        let path = self.config_path(&config_arg);
         let changes = args
             .get("changes")
             .and_then(Value::as_object)
             .context("changes must be an object of the fields to change")?;
+
+        // If a live GUI window owns this config, apply directly through its HTTP control
+        // bridge so the GUI's in-memory state, Engine, Undo history, and Autosaver stay synced!
+        if let Some(receipt) = self
+            .find_external_by_path(&path)
+            .or_else(|| self.find_external_by_rig(&config_arg))
+        {
+            let reply = control::Client::new(receipt)
+                .execute("update_config", json!({ "changes": changes, "save": true }))?;
+            return Ok(reply.into());
+        }
+
         let create = flag(args, "create")?.unwrap_or(false);
         let old = if path.is_file() {
             Config::load(&path)?
@@ -347,7 +522,11 @@ impl Server {
         new.validate()?;
         new.save(&path)?;
         let mut note = format!("Saved {}", path.display());
-        if let Some(rig) = self.rigs.values_mut().find(|r| r.path == path) {
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if let Some(rig) = self.rigs.values_mut().find(|r| {
+            let rp = r.path.canonicalize().unwrap_or_else(|_| r.path.clone());
+            rp == canonical || r.path == path
+        }) {
             let running = rig.overrides.apply(&new);
             if rig.engine.state().example.is_some() {
                 note += "; this rig tracks a video with its own markers, so restart it to use the config's";
@@ -361,8 +540,9 @@ impl Server {
                 }
             }
         }
-        Ok(json!({"path": path, "config": new, "note": note}).into())
+        Ok(json!({ "path": path, "config": new, "note": note }).into())
     }
+
     fn start_rig(&mut self, args: &Map<String, Value>) -> Result<Output> {
         let (path, lock) = match text(args, "config")? {
             Some(name) => {
@@ -430,6 +610,7 @@ impl Server {
         self.settle(&label, wait);
         Ok(self.status(&label).into())
     }
+
     fn start(
         &mut self,
         path: PathBuf,
@@ -465,6 +646,7 @@ impl Server {
         );
         Ok(label)
     }
+
     /// Wait until a rig shows its first frame or stops, at most `seconds`.
     fn settle(&self, label: &str, seconds: f64) {
         let deadline = Instant::now() + Duration::from_secs_f64(seconds);
@@ -476,6 +658,7 @@ impl Server {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
     fn launch_rigs(&mut self, args: &Map<String, Value>) -> Result<Output> {
         let manifest = self.config_path(&text(args, "manifest")?.unwrap_or("rigs".into()));
         let demo = flag(args, "demo")?.unwrap_or(false);
@@ -522,8 +705,9 @@ impl Server {
             self.settle(label, 5.0);
         }
         let rigs: Vec<Value> = started.iter().map(|l| self.status(l)).collect();
-        Ok(json!({"manifest": manifest, "rigs": rigs}).into())
+        Ok(json!({ "manifest": manifest, "rigs": rigs }).into())
     }
+
     fn status(&self, label: &str) -> Value {
         let Some(rig) = self.rigs.get(label) else {
             return Value::Null;
@@ -532,11 +716,15 @@ impl Server {
         let m = state.latest.as_ref().map(|s| &s.measurement);
         json!({
             "rig": label,
+            "mode": "headless",
             "config": rig.path,
             "source": state.source,
             "running": !rig.engine.is_finished(),
+            "paused": state.paused,
             "message": state.message,
             "error": state.error,
+            "command_error": state.command_error,
+            "camera_reconnect_error": state.camera_reconnect_error,
             "frames": state.frames,
             "seconds": (rig.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
             "fps": m.map(|m| (m.capture_fps * 10.0).round() / 10.0),
@@ -545,27 +733,211 @@ impl Server {
             "own_markers": state.example.is_some(),
             "recording": {
                 "active": state.recording.active,
+                "finalized": state.recording.finalized,
+                "take_id": state.recording.take_id,
+                "control_stop_id": state.recording.control_stop_id,
+                "frames_accepted": state.recording.accepted,
                 "frames_written": state.recording.written,
                 "megabytes": (state.recording.bytes as f64 / 1e4).round() / 100.0,
                 "directory": state.recording.directory,
                 "error": state.recording.error,
             },
+            "recording_finalizations": state.recording_finalizations,
             "outputs": {
                 "zmq": rig.config.output.zmq_enabled.then_some(&rig.config.output.zmq_bind),
                 "udp_target": rig.config.output.enabled.then_some(&rig.config.output.target),
                 "udp_dropped": state.udp_dropped,
                 "zmq_dropped": state.zmq_dropped,
+                "output_error": state.output_error,
             },
         })
     }
+
     fn rig_status(&self, args: &Map<String, Value>) -> Result<Output> {
-        if args.contains_key("rig") {
-            let (label, _) = self.rig(args)?;
-            return Ok(self.status(label).into());
+        if let Some(name) = text(args, "rig")? {
+            if self.rigs.contains_key(&name) {
+                return Ok(self.status(&name).into());
+            }
+            if let Some(receipt) = self.find_external_by_rig(&name) {
+                return Ok(control::Client::new(receipt)
+                    .execute("status", json!({}))?
+                    .into());
+            }
+            bail!(
+                "No rig {name:?} is running here or in a live GUI window. Running: {}",
+                self.running_summary()
+            );
         }
-        let rigs: Vec<Value> = self.rigs.keys().map(|l| self.status(l)).collect();
-        Ok(json!({"rigs": rigs}).into())
+        let mut rigs: Vec<Value> = self.rigs.keys().map(|l| self.status(l)).collect();
+        for receipt in self.discover_external() {
+            if let Ok(live) = control::Client::new(receipt).execute("status", json!({})) {
+                rigs.push(live);
+            }
+        }
+        Ok(json!({ "rigs": rigs }).into())
     }
+
+    fn control_rig(&mut self, args: &Map<String, Value>) -> Result<Output> {
+        let command = text(args, "command")?.context("command is required")?;
+        let cmd_args = args
+            .get("args")
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        ensure!(cmd_args.is_object(), "args must be an object");
+
+        // `arrange_grid` across all live GUI windows when rig is omitted or "all".
+        let rig_name = text(args, "rig")?;
+        if command == "arrange_grid" && rig_name.as_deref().is_none_or(|r| r == "all") {
+            let external = self.discover_external();
+            ensure!(
+                !external.is_empty(),
+                "No live Rekkefly GUI windows were discovered to arrange"
+            );
+            let count = external.len();
+            let cols = cmd_args
+                .get("columns")
+                .and_then(Value::as_u64)
+                .map(|c| c.clamp(1, 8) as usize)
+                .unwrap_or_else(|| (count as f32).sqrt().ceil().max(1.0) as usize);
+            let rows = cmd_args
+                .get("rows")
+                .and_then(Value::as_u64)
+                .map(|r| r.clamp(1, 8) as usize)
+                .unwrap_or_else(|| count.div_ceil(cols));
+            let mut arranged = Vec::new();
+            for (slot, receipt) in external.into_iter().enumerate() {
+                let status = control::Client::new(receipt.clone()).execute(
+                    "window_layout",
+                    json!({ "grid": { "columns": cols, "rows": rows, "slot": slot } }),
+                )?;
+                arranged.push(json!({
+                    "instance": receipt.instance,
+                    "pid": receipt.pid,
+                    "slot": slot,
+                    "status": status,
+                }));
+            }
+            return Ok(json!({
+                "columns": cols,
+                "rows": rows,
+                "arranged": arranged,
+            })
+            .into());
+        }
+
+        let name = rig_name
+            .context("rig is required (or use command=\"arrange_grid\" for all GUI windows)")?;
+        if let Some(rig) = self.rigs.get(&name) {
+            let wait_paused = |target: bool| {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while rig.engine.state().paused != target && Instant::now() < deadline {
+                    if rig.engine.is_finished() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            match command.as_str() {
+                "pause" => {
+                    rig.engine.pause(true)?;
+                    wait_paused(true);
+                }
+                "resume" | "start" => {
+                    rig.engine.pause(false)?;
+                    wait_paused(false);
+                }
+                "stop" => rig.engine.stop(),
+                "step" => {
+                    let before = rig.engine.state().frames;
+                    rig.engine.pause(false)?;
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while rig.engine.state().frames <= before && Instant::now() < deadline {
+                        if rig.engine.is_finished() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    let _ = rig.engine.pause(true);
+                    wait_paused(true);
+                }
+                "load_background" => rig.engine.load_background()?,
+                "window_layout" | "arrange_grid" | "set_view" => {
+                    bail!("{command} applies only to live GUI windows, and {name:?} is headless")
+                }
+                "retry_camera" => {
+                    bail!("Use stop_rig then start_rig to reopen a headless rig's camera")
+                }
+                other => bail!("Unsupported control_rig command: {other}"),
+            }
+            return Ok(self.status(&name).into());
+        }
+
+        if let Some(receipt) = self.find_external_by_rig(&name) {
+            let mapped = if command == "arrange_grid" {
+                "window_layout"
+            } else {
+                command.as_str()
+            };
+            let reply = control::Client::new(receipt).execute(mapped, cmd_args)?;
+            return Ok(reply.into());
+        }
+
+        bail!(
+            "No rig {name:?} is running here or in a live GUI window. Running: {}",
+            self.running_summary()
+        )
+    }
+
+    fn gui_inspect(&self, args: &Map<String, Value>) -> Result<Output> {
+        let action =
+            text(args, "action")?.context("action is required (surfaces, screenshot, or ui)")?;
+        let receipt = match text(args, "rig")? {
+            Some(name) => self.find_external_by_rig(&name).ok_or_else(|| {
+                anyhow!(
+                    "No live GUI window {name:?} found. Discovered: {}",
+                    self.running_summary()
+                )
+            })?,
+            None => {
+                let mut all = self.discover_external();
+                ensure!(
+                    !all.is_empty(),
+                    "No live Rekkefly GUI windows found (launch Rekkefly with a window first)"
+                );
+                ensure!(
+                    all.len() == 1,
+                    "Multiple GUI windows are open ({}); pass `rig` to select one",
+                    all.iter()
+                        .map(|r| r.instance.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                all.remove(0)
+            }
+        };
+        let client = control::Client::new(receipt);
+        match action.as_str() {
+            "surfaces" => Ok(client.surfaces()?.into()),
+            "screenshot" => {
+                let save = text(args, "path")?.map(PathBuf::from);
+                let (png, meta) = client.screenshot(save.as_deref())?;
+                Ok(Output {
+                    value: meta,
+                    image: Some(("image/png", png)),
+                })
+            }
+            "ui" => {
+                let ui_args = args
+                    .get("ui")
+                    .cloned()
+                    .context("ui object is required when action=\"ui\"")?;
+                ensure!(ui_args.is_object(), "ui must be a JSON object");
+                Ok(client.ui(ui_args)?.into())
+            }
+            other => bail!("action must be surfaces, screenshot or ui, not {other:?}"),
+        }
+    }
+
     /// Every frame of a running rig for `seconds`, summarised.
     fn measure(&self, args: &Map<String, Value>) -> Result<Output> {
         let (label, rig) = self.rig(args)?;
@@ -591,7 +963,7 @@ impl Server {
             )?;
         }
         let deadline = Instant::now() + Duration::from_secs_f64(seconds);
-        let mut stats: [analyze::Accumulator; 5] = Default::default();
+        let mut stats: [Accumulator; 5] = Default::default();
         let (mut frames, mut skipped, mut previous) = (0u64, 0u64, None::<u64>);
         let (mut first, mut last) = (None, 0u64);
         let mut processing = 0.0_f64;
@@ -662,7 +1034,15 @@ impl Server {
         })
         .into())
     }
+
     fn stop_rig(&mut self, args: &Map<String, Value>) -> Result<Output> {
+        if let Some(name) = text(args, "rig")?
+            && !self.rigs.contains_key(&name)
+            && let Some(receipt) = self.find_external_by_rig(&name)
+        {
+            let stopped = control::Client::new(receipt).execute("stop", json!({}))?;
+            return Ok(json!({ "stopped": [stopped] }).into());
+        }
         let labels: Vec<String> = if args.contains_key("rig") {
             vec![self.rig(args)?.0.clone()]
         } else {
@@ -684,98 +1064,332 @@ impl Server {
             }
             stopped.push(status);
         }
-        Ok(json!({"stopped": stopped}).into())
+        Ok(json!({ "stopped": stopped }).into())
     }
+
     pub fn stop_all(&mut self) {
         for (_, rig) in std::mem::take(&mut self.rigs) {
             rig.engine.wait();
         }
     }
-    fn record(&self, args: &Map<String, Value>) -> Result<Output> {
-        let (label, rig) = self.rig(args)?;
+
+    fn record(&mut self, args: &Map<String, Value>) -> Result<Output> {
+        let name = text(args, "rig")?.context("rig is required")?;
         let enabled = flag(args, "enabled")?.context("enabled is required")?;
-        rig.engine.record(enabled)?;
-        std::thread::sleep(Duration::from_millis(150));
-        Ok(self.status(label).into())
-    }
-    fn save_background(&self, args: &Map<String, Value>) -> Result<Output> {
-        let (label, rig) = self.rig(args)?;
-        rig.engine.save_background()?;
-        let path = rig
-            .config
-            .resolve(&rig.path, &rig.config.tracking.background_path);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut message = String::new();
-        while Instant::now() < deadline {
-            message = rig.engine.state().message;
-            if [
-                "Background saved",
-                "Save background",
-                "Background capture is off",
-            ]
-            .iter()
-            .any(|m| message.starts_with(m))
-            {
-                break;
+        let dir_arg = text(args, "directory")?.map(|d| {
+            let p = PathBuf::from(d);
+            if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().unwrap_or_default().join(p)
             }
-            std::thread::sleep(Duration::from_millis(20));
+        });
+        let stop_request_id = text(args, "stop_request_id")?;
+        let encoding = text(args, "format")?.or(text(args, "encoding")?);
+        let metadata = args.get("recording_metadata").cloned();
+        if let Some(meta) = &metadata {
+            ensure!(meta.is_object(), "recording_metadata must be a JSON object");
         }
-        ensure!(message.starts_with("Background saved"), "{message}");
-        Ok(json!({"rig": label, "background": path, "message": message}).into())
+
+        // 1. Headless rig inside this MCP server.
+        if self.rigs.contains_key(&name) {
+            if enabled {
+                if let Some(enc) = &encoding
+                    && enc != "configured"
+                {
+                    let fmt = match enc.as_str() {
+                        "mjpeg" => VideoFormat::Mjpeg,
+                        "png" => VideoFormat::Png,
+                        "raw" => VideoFormat::Raw,
+                        other => bail!(
+                            "format/encoding must be configured, mjpeg, png or raw, not {other:?}"
+                        ),
+                    };
+                    let rig = self.rigs.get_mut(&name).unwrap();
+                    let mut temp_cfg = rig.config.clone();
+                    temp_cfg.recording.format = fmt;
+                    rig.engine.update(&temp_cfg)?;
+                    rig.config = temp_cfg;
+                }
+                let rig = self.rigs.get(&name).unwrap();
+                if let Some(dir) = &dir_arg {
+                    rig.engine.record_to(dir.clone())?;
+                } else {
+                    rig.engine.record(true)?;
+                }
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let state = rig.engine.state();
+                    if let Some(err) = &state.recording.error {
+                        bail!("{err}");
+                    }
+                    if let Some(cmd_err) = &state.command_error {
+                        bail!("{cmd_err}");
+                    }
+                    if state.recording.active && (state.recording.accepted > 0 || state.paused) {
+                        if let (Some(meta), Some(take_dir)) =
+                            (&metadata, state.recording.directory.as_ref())
+                        {
+                            let sidecar = take_dir.join("recording_metadata.json");
+                            if !sidecar.exists()
+                                && let Ok(bytes) = serde_json::to_vec_pretty(meta)
+                            {
+                                let _ = atomic_write(&sidecar, &bytes);
+                            }
+                        }
+                        break;
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Timed out waiting for recording to accept its first frame"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            } else {
+                let rig = self.rigs.get(&name).unwrap();
+                if let (Some(dir), Some(req_id)) = (&dir_arg, &stop_request_id) {
+                    rig.engine.stop_recording_if(dir.clone(), req_id.clone())?;
+                } else {
+                    rig.engine.record(false)?;
+                }
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let state = rig.engine.state();
+                    if let Some(err) = &state.recording.error {
+                        bail!("{err}");
+                    }
+                    if !state.recording.active
+                        && (state.recording.finalized || state.recording.accepted == 0)
+                        && state.recording.accepted == state.recording.written
+                    {
+                        break;
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Timed out waiting for recording finalization to drain"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            return Ok(self.status(&name).into());
+        }
+
+        // 2. Live external GUI window via HTTP control bridge.
+        if let Some(receipt) = self.find_external_by_rig(&name) {
+            let client = control::Client::new(receipt);
+            if enabled {
+                let mut req = Map::new();
+                if let Some(dir) = &dir_arg {
+                    req.insert(
+                        "directory".into(),
+                        Value::String(dir.to_string_lossy().into_owned()),
+                    );
+                }
+                if let Some(enc) = &encoding {
+                    req.insert("recording_tuning".into(), json!({ "encoding": enc }));
+                }
+                if let Some(meta) = metadata.clone() {
+                    req.insert("recording_metadata".into(), meta);
+                }
+                client.execute("record_start", Value::Object(req))?;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let status = client.execute("status", json!({}))?;
+                    if let Some(err) = status["recording"]["error"].as_str() {
+                        bail!("{err}");
+                    }
+                    let active = status["recording"]["active"].as_bool() == Some(true);
+                    let accepted = status["recording"]["frames_accepted"].as_u64().unwrap_or(0);
+                    let paused = status["paused"].as_bool() == Some(true);
+                    if active && (accepted > 0 || paused) {
+                        if let (Some(meta), Some(take_dir)) = (
+                            &metadata,
+                            status["recording"]["directory"].as_str().map(PathBuf::from),
+                        ) {
+                            let sidecar = take_dir.join("recording_metadata.json");
+                            if !sidecar.exists()
+                                && let Ok(bytes) = serde_json::to_vec_pretty(meta)
+                            {
+                                let _ = atomic_write(&sidecar, &bytes);
+                            }
+                        }
+                        return Ok(status.into());
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Timed out waiting for GUI recording to accept its first frame"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            } else {
+                let mut req = Map::new();
+                if let (Some(dir), Some(req_id)) = (&dir_arg, &stop_request_id) {
+                    req.insert(
+                        "expected_directory".into(),
+                        Value::String(dir.to_string_lossy().into_owned()),
+                    );
+                    req.insert("stop_request_id".into(), Value::String(req_id.clone()));
+                }
+                client.execute("record_stop", Value::Object(req))?;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let status = client.execute("status", json!({}))?;
+                    if let Some(err) = status["recording"]["error"].as_str() {
+                        bail!("{err}");
+                    }
+                    let active = status["recording"]["active"].as_bool() == Some(true);
+                    let finalized = status["recording"]["finalized"].as_bool() == Some(true);
+                    let accepted = status["recording"]["frames_accepted"].as_u64().unwrap_or(0);
+                    let written = status["recording"]["frames_written"].as_u64().unwrap_or(0);
+                    if !active && (finalized || accepted == 0) && accepted == written {
+                        return Ok(status.into());
+                    }
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Timed out waiting for GUI recording finalization"
+                    );
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+
+        bail!(
+            "No rig {name:?} is running here or in a live GUI window. Running: {}",
+            self.running_summary()
+        )
     }
+
+    fn save_background(&self, args: &Map<String, Value>) -> Result<Output> {
+        let name = text(args, "rig")?.context("rig is required")?;
+        if let Some(rig) = self.rigs.get(&name) {
+            rig.engine.save_background()?;
+            let path = rig
+                .config
+                .resolve(&rig.path, &rig.config.tracking.background_path);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut message = String::new();
+            while Instant::now() < deadline {
+                message = rig.engine.state().message;
+                if [
+                    "Background saved",
+                    "Save background",
+                    "Background capture is off",
+                ]
+                .iter()
+                .any(|m| message.starts_with(m))
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            ensure!(message.starts_with("Background saved"), "{message}");
+            return Ok(json!({ "rig": name, "background": path, "message": message }).into());
+        }
+
+        if let Some(receipt) = self.find_external_by_rig(&name) {
+            let client = control::Client::new(receipt);
+            client.execute("save_background", json!({}))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                let status = client.execute("status", json!({}))?;
+                let msg = status["message"].as_str().unwrap_or("");
+                if msg.starts_with("Background saved") {
+                    return Ok(json!({ "rig": name, "message": msg, "status": status }).into());
+                }
+                if msg.starts_with("Save background")
+                    || msg.starts_with("Background capture is off")
+                {
+                    bail!("{msg}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            bail!("Timed out waiting for GUI background capture");
+        }
+
+        bail!(
+            "No rig {name:?} is running here or in a live GUI window. Running: {}",
+            self.running_summary()
+        )
+    }
+
     fn snapshot(&self, args: &Map<String, Value>) -> Result<Output> {
         let width = count(args, "width")?.unwrap_or(640).clamp(64, 4096) as u32;
-        let (frame, measurement, config, origin) = if args.contains_key("rig") {
-            let (label, rig) = self.rig(args)?;
-            let state: State = rig.engine.state();
-            let latest = state
-                .latest
-                .clone()
-                .context("No frame yet; check rig_status")?;
-            let config = state.example.clone().unwrap_or_else(|| rig.config.clone());
-            (
-                (*latest.frame).clone(),
-                latest.measurement.clone(),
-                config,
-                json!({"rig": label, "frames": state.frames}),
-            )
-        } else {
-            let video = PathBuf::from(
-                text(args, "video")?.context("give rig (a running rig) or video (a file)")?,
+        let include_profiles = flag(args, "include_profiles")?.unwrap_or(false);
+        let difference = flag(args, "difference")?.unwrap_or(false);
+
+        if let Some(name) = text(args, "rig")? {
+            if let Some(rig) = self.rigs.get(&name) {
+                let state: State = rig.engine.state();
+                let latest = state
+                    .latest
+                    .clone()
+                    .context("No frame yet; check rig_status")?;
+                let config = state.example.clone().unwrap_or_else(|| rig.config.clone());
+                let display_frame = if difference {
+                    latest
+                        .foreground
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_else(|| (*latest.frame).clone())
+                } else {
+                    (*latest.frame).clone()
+                };
+                return build_snapshot_output(
+                    &display_frame,
+                    &config,
+                    &latest.measurement,
+                    json!({ "rig": name, "frames": state.frames }),
+                    width,
+                    include_profiles,
+                );
+            }
+            if let Some(receipt) = self.find_external_by_rig(&name) {
+                let mut reply = control::Client::new(receipt).execute(
+                    "snapshot",
+                    json!({
+                        "width": width,
+                        "include_profiles": include_profiles,
+                        "difference": difference,
+                    }),
+                )?;
+                let jpeg = reply
+                    .get_mut("image")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|img| img.remove("jpeg_base64"))
+                    .and_then(|v| v.as_str().map(control::decode_base64))
+                    .transpose()?;
+                return Ok(Output {
+                    value: reply,
+                    image: jpeg.map(|bytes| ("image/jpeg", bytes)),
+                });
+            }
+            bail!(
+                "No rig {name:?} is running here or in a live GUI window. Running: {}",
+                self.running_summary()
             );
-            let (config, path) = self.optional_config(args)?;
-            let options = TrackOptions {
-                video_markers: config.is_none(),
-                ..Default::default()
-            };
-            let (config, own) = analyze::video_config(&video, config.as_ref(), &options)?;
-            let index = count(args, "frame")?.unwrap_or(0);
-            let (frame, measurement) = frame_of(&config, &path, index)?;
-            (
-                frame,
-                measurement,
-                config,
-                json!({"video": video, "frame": index, "own_markers": own}),
-            )
+        }
+
+        let video = PathBuf::from(
+            text(args, "video")?.context("give rig (a running rig) or video (a file)")?,
+        );
+        let (config, path) = self.optional_config(args)?;
+        let options = TrackOptions {
+            video_markers: config.is_none(),
+            ..Default::default()
         };
-        let image = overlay::render(&frame, &config, Some(&measurement))
-            .fit_width(width)
-            .to_jpeg(85)?;
-        let mut value = origin;
-        value["angles_deg"] = angles(&measurement);
-        value["edges_deg"] = json!({
-            "left": measurement.left.angles_rad.iter().map(|a| round(a.to_degrees())).collect::<Vec<_>>(),
-            "right": measurement.right.angles_rad.iter().map(|a| round(a.to_degrees())).collect::<Vec<_>>(),
-        });
-        value["image"] = json!({
-            "width": frame.width, "height": frame.height,
-            "legend": "Magenta dot head, cyan dot tail; red sector left wing, green right wing; bold line = reported edge, thin = other edges found.",
-        });
-        Ok(Output {
-            value,
-            image: Some(image),
-        })
+        let (config, own) = analyze::video_config(&video, config.as_ref(), &options)?;
+        let index = count(args, "frame")?.unwrap_or(0);
+        let (frame, measurement) = frame_of(&config, &path, index, difference)?;
+        build_snapshot_output(
+            &frame,
+            &config,
+            &measurement,
+            json!({ "video": video, "frame": index, "own_markers": own }),
+            width,
+            include_profiles,
+        )
     }
+
     /// A config given by name or path, and the path that resolves its files.
     fn optional_config(&self, args: &Map<String, Value>) -> Result<(Option<Config>, PathBuf)> {
         match text(args, "config")? {
@@ -786,15 +1400,11 @@ impl Server {
             None => Ok((None, self.directory.join("unused.toml"))),
         }
     }
+
     fn track_video(&self, args: &Map<String, Value>) -> Result<Output> {
         let video = PathBuf::from(text(args, "video")?.context("video is required")?);
         let (config, path) = self.optional_config(args)?;
-        let method = match text(args, "method")?.as_deref() {
-            None => None,
-            Some("robust" | "wing_blur") => Some(Method::WingBlur),
-            Some("classic" | "edge") => Some(Method::Edge),
-            Some(other) => bail!("method is robust or classic, not {other:?}"),
-        };
+        let method = parse_method_arg(text(args, "method")?.as_deref())?;
         let options = TrackOptions {
             frames: count(args, "frames")?,
             method,
@@ -805,6 +1415,58 @@ impl Server {
         let summary = analyze::track(&video, config.as_ref(), &path, &options)?;
         Ok(serde_json::to_value(summary)?.into())
     }
+
+    fn evaluate_tracking(&self, args: &Map<String, Value>) -> Result<Output> {
+        let method = parse_method_arg(text(args, "method")?.as_deref())?;
+        if let Some(video) = text(args, "video")? {
+            let video = PathBuf::from(video);
+            let (config, path) = self.optional_config(args)?;
+            let options = TrackOptions {
+                frames: count(args, "frames")?,
+                method,
+                csv: text(args, "csv")?.map(PathBuf::from),
+                jsonl: text(args, "jsonl")?.map(PathBuf::from),
+                video_markers: flag(args, "video_markers")?.unwrap_or(config.is_none()),
+            };
+            let summary = analyze::track(&video, config.as_ref(), &path, &options)?;
+            return Ok(json!({
+                "mode": "video",
+                "summary": summary,
+            })
+            .into());
+        }
+
+        // Deterministic synthetic ground-truth evaluation across intrusion scenarios.
+        let (base_config, _) = self.optional_config(args)?;
+        let frames = count(args, "frames")?.unwrap_or(180).clamp(1, 10_000) as usize;
+        let subtract_bg = flag(args, "subtract_background")?.unwrap_or(true);
+        let chosen_method = method.unwrap_or(Method::WingBlur);
+        let noise_override = number(args, "noise")?.map(|n| n as f32);
+        let scenario = text(args, "scenario")?.unwrap_or_else(|| "legs_kicks".into());
+
+        let scenarios = synthetic_scenarios(&scenario, noise_override)?;
+        let mut results = Vec::new();
+        for (label, scene_opts, wide) in scenarios {
+            results.push(run_synthetic_eval(
+                label,
+                scene_opts,
+                wide,
+                base_config.as_ref(),
+                chosen_method,
+                frames,
+                subtract_bg,
+            )?);
+        }
+        Ok(json!({
+            "mode": "synthetic_ground_truth",
+            "method": chosen_method,
+            "frames_per_scenario": frames,
+            "subtract_background": subtract_bg,
+            "scenarios": results,
+        })
+        .into())
+    }
+
     fn clip_video(&self, args: &Map<String, Value>) -> Result<Output> {
         let input = PathBuf::from(text(args, "input")?.context("input is required")?);
         let output = PathBuf::from(text(args, "output")?.context("output is required")?);
@@ -830,6 +1492,7 @@ impl Server {
         })
         .into())
     }
+
     fn benchmark(&self, args: &Map<String, Value>) -> Result<Output> {
         let (config, _) = self.optional_config(args)?;
         let frames = count(args, "frames")?.unwrap_or(2000).clamp(1, 1_000_000);
@@ -837,35 +1500,233 @@ impl Server {
         Ok(serde_json::to_value(result)?.into())
     }
 }
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop_all();
     }
 }
-/// Standard base64 with padding, for image content.
-fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b = [
-            chunk[0],
-            *chunk.get(1).unwrap_or(&0),
-            *chunk.get(2).unwrap_or(&0),
-        ];
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        for k in 0..4 {
-            if k <= chunk.len() {
-                out.push(TABLE[(n >> (18 - 6 * k) & 63) as usize] as char);
-            } else {
-                out.push('=');
+
+fn parse_method_arg(value: Option<&str>) -> Result<Option<Method>> {
+    match value {
+        None => Ok(None),
+        Some("robust" | "wing_blur") => Ok(Some(Method::WingBlur)),
+        Some("classic" | "edge") => Ok(Some(Method::Edge)),
+        Some("centroid") => Ok(Some(Method::Centroid)),
+        Some(other) => bail!("method is robust, classic or centroid, not {other:?}"),
+    }
+}
+
+fn build_snapshot_output(
+    frame: &GrayFrame,
+    config: &Config,
+    measurement: &Measurement,
+    mut value: Value,
+    width: u32,
+    include_profiles: bool,
+) -> Result<Output> {
+    let jpeg = overlay::render(frame, config, Some(measurement))
+        .fit_width(width)
+        .to_jpeg(85)?;
+    value["angles_deg"] = angles(measurement);
+    value["edges_deg"] = json!({
+        "left": measurement.left.angles_rad.iter().map(|a| round(a.to_degrees())).collect::<Vec<_>>(),
+        "right": measurement.right.angles_rad.iter().map(|a| round(a.to_degrees())).collect::<Vec<_>>(),
+    });
+    if include_profiles {
+        let part_json = |p: &PartState, s: &Sector| {
+            json!({
+                "enabled": p.enabled,
+                "threshold": s.threshold,
+                "peak_gradient": p.peak_gradient,
+                "strength": p.strength,
+                "coverage": p.coverage,
+                "gradients": p.gradients,
+                "profile": p.profile,
+                "filtered": p.filtered,
+            })
+        };
+        value["profiles"] = json!({
+            "left": part_json(&measurement.left, &config.tracking.left),
+            "right": part_json(&measurement.right, &config.tracking.right),
+            "head": part_json(&measurement.head, &config.tracking.head),
+            "abdomen": part_json(&measurement.abdomen, &config.tracking.abdomen),
+        });
+    }
+    value["image"] = json!({
+        "width": frame.width,
+        "height": frame.height,
+        "legend": "Magenta dot head, cyan dot tail; red sector left wing, green right wing; bold line = reported edge, thin = other edges found.",
+    });
+    Ok(Output {
+        value,
+        image: Some(("image/jpeg", jpeg)),
+    })
+}
+
+fn synthetic_scenarios(
+    name: &str,
+    noise_override: Option<f32>,
+) -> Result<Vec<(&'static str, SceneOptions, bool)>> {
+    let mut base = SceneOptions::default();
+    if let Some(n) = noise_override {
+        base.noise = n.clamp(0.0, 64.0);
+    }
+    let all = vec![
+        (
+            "clean",
+            SceneOptions {
+                antennae: false,
+                legs: false,
+                leg_kicks: false,
+                ..base.clone()
+            },
+            false,
+        ),
+        ("legs_kicks", base.clone(), false),
+        (
+            "antennae",
+            SceneOptions {
+                leg_kicks: false,
+                ..base.clone()
+            },
+            true,
+        ),
+        (
+            "reaching_legs",
+            SceneOptions {
+                reaching_legs: true,
+                ..base.clone()
+            },
+            false,
+        ),
+        (
+            "faint_wings",
+            SceneOptions {
+                wing_contrast: 0.06,
+                ..base
+            },
+            false,
+        ),
+    ];
+    if name == "all" {
+        return Ok(all);
+    }
+    let found: Vec<_> = all.into_iter().filter(|(k, _, _)| *k == name).collect();
+    ensure!(
+        !found.is_empty(),
+        "Unknown scenario {name:?}; choose clean, legs_kicks, antennae, reaching_legs, faint_wings, or all"
+    );
+    Ok(found)
+}
+
+fn run_synthetic_eval(
+    label: &str,
+    options: SceneOptions,
+    wide: bool,
+    base_config: Option<&Config>,
+    method: Method,
+    frames: usize,
+    subtract_bg: bool,
+) -> Result<Value> {
+    let mut config = base_config.cloned().unwrap_or_else(Config::demo);
+    let (width, height, _) = config.source.dimensions();
+    let scene = Scene::new(width, height, options);
+    if base_config.is_none() {
+        scene.configure(&mut config);
+        let scale = width as f32 / 640.0;
+        let reach = if wide { 100.0 } else { 85.0 };
+        for (i, s) in [&mut config.tracking.left, &mut config.tracking.right]
+            .into_iter()
+            .enumerate()
+        {
+            s.start_deg = if i == 0 { 135.0 } else { -reach };
+            s.span_deg = 45.0 + reach;
+            s.inner_radius = 55.0 * scale;
+            s.outer_radius = 185.0 * scale;
+            s.method = method;
+            s.threshold = 0.0;
+            s.max_edges = 2;
+            s.primary_edge = PrimaryEdge::Strongest;
+        }
+    } else {
+        config.tracking.left.method = method;
+        config.tracking.right.method = method;
+    }
+    config.tracking.subtract_background = subtract_bg;
+    let background = subtract_bg.then(|| scene.empty());
+    let tracker = Tracker::new(&config, width, height);
+
+    let mut errors = Vec::with_capacity(frames * 2);
+    let mut times = Vec::with_capacity(frames);
+    let mut stats: [Accumulator; 3] = Default::default();
+    let mut missing = 0usize;
+    let started = Instant::now();
+    for k in 0..frames {
+        let t = k as f32 / 30.0;
+        let frame = scene.render(t, k as u64);
+        let truth = scene.truth(t);
+        let m = tracker.process(&frame, background.as_ref(), (t * 1e9) as u64)?;
+        times.push(m.processing_us);
+        stats[0].add(m.left.angle_rad);
+        stats[1].add(m.right.angle_rad);
+        stats[2].add(m.left_minus_right_rad);
+        for (wing, part) in [&m.left, &m.right].into_iter().enumerate() {
+            match part.angle_rad {
+                Some(a) => errors.push((a - truth.front[wing]).abs().to_degrees()),
+                None => missing += 1,
             }
         }
     }
-    out
+    let elapsed = started.elapsed().as_secs_f64();
+    errors.sort_by(f32::total_cmp);
+    times.sort_by(f32::total_cmp);
+    let over_4 = errors.iter().filter(|&&e| e > 4.0).count() + missing;
+    let median_err = errors.get(errors.len() / 2).copied().unwrap_or(0.0);
+    let p95_err = errors
+        .get(((errors.len().saturating_sub(1)) as f64 * 0.95).round() as usize)
+        .copied()
+        .unwrap_or(0.0);
+    let worst_err = errors.last().copied().unwrap_or(0.0);
+    let mean_us = times.iter().map(|&t| t as f64).sum::<f64>() / times.len().max(1) as f64;
+    let p99_us = times
+        .get(((times.len().saturating_sub(1)) as f64 * 0.99).round() as usize)
+        .copied()
+        .unwrap_or(0.0) as f64;
+    let [left, right, left_minus_right]: [AngleStats; 3] = stats.map(|s| s.stats());
+    let timing = Timing {
+        frames_per_second: (frames as f64 / elapsed.max(1e-9) * 10.0).round() / 10.0,
+        seconds: (elapsed * 1000.0).round() / 1000.0,
+        mean_us: (mean_us * 10.0).round() / 10.0,
+        p99_us: (p99_us * 10.0).round() / 10.0,
+        max_us: (times.last().copied().unwrap_or(0.0) as f64 * 10.0).round() / 10.0,
+    };
+    Ok(json!({
+        "scenario": label,
+        "wing_observations": frames * 2,
+        "missing": missing,
+        "wrong_over_4_deg": over_4,
+        "median_error_deg": round(median_err),
+        "p95_error_deg": round(p95_err),
+        "worst_error_deg": round(worst_err),
+        "timing": timing,
+        "angles_deg": {
+            "left": left,
+            "right": right,
+            "left_minus_right": left_minus_right,
+        }
+    }))
 }
+
+/// Standard base64 with padding, for image content.
+fn base64(bytes: &[u8]) -> String {
+    control::encode_base64(bytes)
+}
+
 fn round(v: f32) -> f64 {
     (v as f64 * 100.0).round() / 100.0
 }
+
 fn angles(m: &Measurement) -> Value {
     let deg = |a: Option<f32>| a.map(|a| round(a.to_degrees()));
     json!({
@@ -877,6 +1738,7 @@ fn angles(m: &Measurement) -> Value {
         "abdomen": deg(m.abdomen.angle_rad),
     })
 }
+
 fn source_summary(source: &SourceConfig) -> String {
     let (w, h, fps) = source.dimensions();
     let what = match source {
@@ -887,12 +1749,80 @@ fn source_summary(source: &SourceConfig) -> String {
     };
     format!("{what}, {w}×{h} @ {fps} fps")
 }
-/// Track one frame of the config's video source.
+
+/// Seek directly to `index` in an AVI without decoding intermediate frames,
+/// then track that single frame (falling back to FFmpeg sequential read only for non-AVI containers).
 fn frame_of(
     config: &Config,
     path: &Path,
     index: u64,
-) -> Result<(crate::frame::GrayFrame, Measurement)> {
+    difference: bool,
+) -> Result<(GrayFrame, Measurement)> {
+    let (w, h, _) = config.source.dimensions();
+    let raw_frame = if let SourceConfig::Video {
+        path: video_path, ..
+    } = &config.source
+    {
+        let resolved = config.resolve(path, video_path);
+        if avi::is_avi(&resolved) {
+            let mut reader = AviReader::open(&resolved)?;
+            let skipped = reader.skip(index)?;
+            ensure!(
+                skipped == index,
+                "The video has fewer than {} frames",
+                index + 1
+            );
+            let mut chunk = Vec::new();
+            let mut pixels = Vec::new();
+            ensure!(
+                reader.next_frame(&mut chunk, &mut pixels)?,
+                "The video has fewer than {} frames",
+                index + 1
+            );
+            let info = reader.info();
+            let fitted = frame::fit(pixels, (info.width, info.height), w, h)?;
+            GrayFrame::new(w, h, fitted, 0, index)?
+        } else {
+            sequential_frame_of(config, path, index)?
+        }
+    } else {
+        sequential_frame_of(config, path, index)?
+    };
+
+    let bg_file = config.resolve(path, &config.tracking.background_path);
+    let background = if config.tracking.subtract_background {
+        Some(
+            GrayFrame::load(&bg_file)
+                .with_context(|| format!("Background {}", bg_file.display()))?,
+        )
+    } else if difference && bg_file.is_file() {
+        GrayFrame::load(&bg_file).ok()
+    } else {
+        None
+    };
+
+    let measurement = Tracker::new(config, w, h).process(
+        &raw_frame,
+        if config.tracking.subtract_background {
+            background.as_ref()
+        } else {
+            None
+        },
+        0,
+    )?;
+    let display_frame = if difference
+        && let Some(bg) = &background
+        && bg.width == raw_frame.width
+        && bg.height == raw_frame.height
+    {
+        raw_frame.difference(bg)?
+    } else {
+        raw_frame
+    };
+    Ok((display_frame, measurement))
+}
+
+fn sequential_frame_of(config: &Config, path: &Path, index: u64) -> Result<GrayFrame> {
     let child: source::ChildControl = Default::default();
     let mut opened = source::open(config, path, child)?.source;
     let stop = std::sync::atomic::AtomicBool::new(false);
@@ -904,21 +1834,9 @@ fn frame_of(
                 .with_context(|| format!("The video has fewer than {} frames", index + 1))?,
         );
     }
-    let frame = frame.expect("at least one frame was read");
-    let background = if config.tracking.subtract_background {
-        let file = config.resolve(path, &config.tracking.background_path);
-        Some(
-            crate::frame::GrayFrame::load(&file)
-                .with_context(|| format!("Background {}", file.display()))?,
-        )
-    } else {
-        None
-    };
-    let (w, h, _) = config.source.dimensions();
-    let measurement =
-        crate::tracker::Tracker::new(config, w, h).process(&frame, background.as_ref(), 0)?;
-    Ok((frame, measurement))
+    Ok(frame.expect("at least one frame was read"))
 }
+
 /// RFC 7386 JSON merge patch: objects merge, anything else replaces.
 fn merge(target: &mut Value, patch: &Value) {
     match (target, patch) {
@@ -934,6 +1852,7 @@ fn merge(target: &mut Value, patch: &Value) {
         (target, patch) => *target = patch.clone(),
     }
 }
+
 fn text(args: &Map<String, Value>, key: &str) -> Result<Option<String>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -941,6 +1860,7 @@ fn text(args: &Map<String, Value>, key: &str) -> Result<Option<String>> {
         Some(other) => bail!("{key} must be a string, not {other}"),
     }
 }
+
 fn flag(args: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -948,6 +1868,7 @@ fn flag(args: &Map<String, Value>, key: &str) -> Result<Option<bool>> {
         Some(other) => bail!("{key} must be true or false, not {other}"),
     }
 }
+
 fn number(args: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -958,6 +1879,7 @@ fn number(args: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
             .with_context(|| format!("{key} must be a number")),
     }
 }
+
 fn count(args: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -967,6 +1889,7 @@ fn count(args: &Map<String, Value>, key: &str) -> Result<Option<u64>> {
             .with_context(|| format!("{key} must be a whole number ≥ 0")),
     }
 }
+
 fn port(args: &Map<String, Value>, key: &str) -> Result<Option<u16>> {
     count(args, key)?
         .map(|p| {
@@ -984,7 +1907,9 @@ pub fn tools() -> Vec<Value> {
     let boolean = |d: &str| json!({"type": "boolean", "description": d});
     let integer = |d: &str| json!({"type": "integer", "minimum": 0, "description": d});
     let number = |d: &str| json!({"type": "number", "minimum": 0, "description": d});
-    let rig = string("A running rig's label, as rig_status lists it.");
+    let rig = string(
+        "A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it.",
+    );
     let config = string(
         "A config name in the config folder (camera-a, bogong-moth) or a path to a .toml file.",
     );
@@ -1018,7 +1943,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "list_cameras",
             "List cameras",
-            "Cameras this computer can open, with the numbers to use as `device`.",
+            "Cameras this computer can open, returning both display strings (`cameras`) and structured `devices` with persistent hardware IDs, port IDs, backend indices and `preferred_selector`.",
             json!({}),
             &[],
             true,
@@ -1027,7 +1952,16 @@ pub fn tools() -> Vec<Value> {
         tool(
             "list_configs",
             "List rig configs",
-            "Every rig config (.toml) in the config folder with its camera or video, outputs and whether it is running, plus rig manifests (rigs.toml).",
+            "Every rig config (.toml) in the config folder with its camera or video, outputs and whether it is running headless or open in a live GUI window, plus rig manifests (rigs.toml).",
+            json!({}),
+            &[],
+            true,
+            false,
+        ),
+        tool(
+            "list_instances",
+            "List live Rekkefly instances",
+            "Discover all running Rekkefly GUI windows and headless MCP rigs on this computer, with their PID, instance label, config path, live control URL and current status.",
             json!({}),
             &[],
             true,
@@ -1036,7 +1970,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "get_config",
             "Read a config",
-            "A rig config as JSON (every field) and as its commented TOML file, which explains each setting.",
+            "A rig config as JSON (every field) and as its commented TOML file, reading live in-memory state if open in a GUI window.",
             json!({"config": config}),
             &["config"],
             true,
@@ -1045,7 +1979,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "update_config",
             "Change a config",
-            "Change fields of a rig config and save it (comments in the file are kept). `changes` is a JSON merge patch on the get_config JSON, for example {\"tracking\": {\"left\": {\"spike_width_deg\": 6}}} or {\"head\": {\"x\": 320, \"y\": 170}}. Invalid values are rejected and nothing is written. A rig running this config picks up marker and detector changes at once; source and output changes need a restart.",
+            "Change fields of a rig config and save it (comments in the file are kept). `changes` is a JSON merge patch on the get_config JSON, for example {\"tracking\": {\"left\": {\"spike_width_deg\": 6}}} or {\"head\": {\"x\": 320, \"y\": 170}}. Invalid values are rejected and nothing is written. Applies immediately to any headless or live GUI rig running this config without overwrite races.",
             json!({"config": config, "changes": {"type": "object", "description": "The fields to change, nested as in get_config."},
                    "create": boolean("Create the config from the defaults if it does not exist (default false).")}),
             &["config", "changes"],
@@ -1088,16 +2022,39 @@ pub fn tools() -> Vec<Value> {
         tool(
             "rig_status",
             "Rig status and live angles",
-            "Status of one running rig (or all): frames, frame rate, tracking time, the latest wing angles in degrees (left, right, L−R, head, abdomen), recording and outputs.",
+            "Status of one running headless or GUI rig (or all): frames, frame rate, tracking time, latest wing angles in degrees (left, right, L−R, head, abdomen), recording progress/finalizations and outputs.",
             json!({"rig": rig.clone()}),
             &[],
             true,
             false,
         ),
         tool(
+            "control_rig",
+            "Control a running rig or GUI window",
+            "Send an operational command (pause, resume, start, stop, step, retry_camera, load_background, window_layout, arrange_grid, or set_view) to a running headless or GUI rig, or arrange_grid across all open GUI windows.",
+            json!({"rig": rig.clone(),
+                   "command": {"type": "string", "enum": ["pause", "resume", "start", "stop", "step", "retry_camera", "load_background", "window_layout", "arrange_grid", "set_view"], "description": "Operational command to run."},
+                   "args": {"type": "object", "description": "Optional arguments (e.g. {size: [640, 480], position: [0, 28], grid: {columns: 2, rows: 2, slot: 0}} or {diagnostics: true, overlays: true})."}}),
+            &["command"],
+            false,
+            false,
+        ),
+        tool(
+            "gui_inspect",
+            "Inspect or drive a live GUI window",
+            "Inspect native GUI viewport surfaces (`action = \"surfaces\"`), capture the rendered window as a PNG (`action = \"screenshot\"`), or inject synthetic clicks/drags/keys (`action = \"ui\"`).",
+            json!({"rig": rig.clone(),
+                   "action": {"type": "string", "enum": ["surfaces", "screenshot", "ui"], "description": "GUI inspection or interaction action."},
+                   "path": string("With action=\"screenshot\": optional file path to also write the PNG."),
+                   "ui": {"type": "object", "description": "With action=\"ui\": {action: \"click\"|\"move\"|\"press\"|\"release\"|\"drag\"|\"scroll\"|\"key\"|\"text\", x, y, to_x, to_y, button, key, text, ctrl, shift, alt, command}."}}),
+            &["action"],
+            false,
+            false,
+        ),
+        tool(
             "measure",
             "Measure a rig for a while",
-            "Collect every frame of a running rig for some seconds and summarise each angle in degrees (frames measured, mean, spread, minimum, maximum), for example the mean L−R of a trial. skipped_frames counts gaps in the camera's frame numbers: exposures the camera dropped, or that could not be delivered. Optionally writes every frame to a CSV. Blocks for `seconds`.",
+            "Collect every frame of a running rig for some seconds and summarise each angle in degrees (frames measured, mean, spread, minimum, maximum), for example the mean L−R of a trial. skipped_frames counts gaps in the camera's frame numbers. Optionally writes every frame to a CSV. Blocks for `seconds`.",
             json!({"rig": rig.clone(),
                    "seconds": number("How long to measure (default 5, at most 600)."),
                    "csv": string("Also write every frame here (degrees).")}),
@@ -1108,7 +2065,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "stop_rig",
             "Stop a rig",
-            "Stop a rig (or every rig if none is named), finishing any recording, and return its final status.",
+            "Stop a rig (or every headless rig started here if none is named), finishing any recording, and return its final status.",
             json!({"rig": rig.clone()}),
             &[],
             false,
@@ -1117,8 +2074,14 @@ pub fn tools() -> Vec<Value> {
         tool(
             "record",
             "Start or stop recording",
-            "Start or stop recording a running rig's camera to its recording folder (MJPEG AVI by default).",
-            json!({"rig": rig.clone(), "enabled": boolean("true starts, false stops.")}),
+            "Start or stop recording a running headless or GUI rig, waiting up to 15 s for the first accepted frame on start and for complete writer finalization (`accepted == written`) on stop.",
+            json!({"rig": rig.clone(),
+                   "enabled": boolean("true starts, false stops."),
+                   "directory": string("Optional target directory for an owned take (start) or expected directory (stop)."),
+                   "format": {"type": "string", "enum": ["configured", "mjpeg", "png", "raw"], "description": "Optional recording codec override."},
+                   "encoding": {"type": "string", "enum": ["configured", "mjpeg", "png", "raw"], "description": "Alias for format (MATREX VR recording_tuning compatibility)."},
+                   "stop_request_id": string("Optional 32-hex stop request token when stopping an owned take."),
+                   "recording_metadata": {"type": "object", "description": "Optional experiment/trial metadata ({experiment_id, trial_id, trigger_id, trigger_unix_ns, tags})."}}),
             &["rig", "enabled"],
             false,
             false,
@@ -1126,7 +2089,7 @@ pub fn tools() -> Vec<Value> {
         tool(
             "save_background",
             "Save the background",
-            "Save the rig's next frame as its background image, for background subtraction. Capture an empty scene first.",
+            "Save a running headless or GUI rig's next frame as its background image, for background subtraction. Capture an empty scene first.",
             json!({"rig": rig.clone()}),
             &["rig"],
             false,
@@ -1135,12 +2098,14 @@ pub fn tools() -> Vec<Value> {
         tool(
             "snapshot",
             "Look at the tracking",
-            "An image of a frame with the tracking drawn on it (body axis, sectors, detected edges) and its angles. Use `rig` for the latest live frame, or `video` (with `frame` and optionally `config`) for any frame of a file. Check this after moving markers.",
+            "An image of a frame with the tracking drawn on it (body axis, sectors, detected edges) and its angles. Works on live headless or GUI rigs (`rig`) or any indexed frame of a video file (`video` + `frame`, O(1) indexed seek on AVI). Pass `include_profiles: true` to inspect raw/filtered angular profiles and candidate edge gradients.",
             json!({"rig": rig,
                    "video": string("A video file, instead of a running rig."),
-                   "frame": integer("With video: the frame number (default 0)."),
+                   "frame": integer("With video: the zero-based frame number (default 0; O(1) seek on AVI)."),
                    "config": string("With video: the config whose markers to use (default: the video's own, or the defaults)."),
-                   "width": integer("Image width in pixels (default 640).")}),
+                   "width": integer("Image width in pixels (default 640)."),
+                   "include_profiles": boolean("Include raw/filtered angular profiles, candidate gradients, peak_gradient, threshold and ROI coverage."),
+                   "difference": boolean("Render the background-subtracted foreground frame when available.")}),
             &[],
             true,
             false,
@@ -1151,13 +2116,31 @@ pub fn tools() -> Vec<Value> {
             "Track every frame of a video as fast as possible and summarise it: frames per second, tracking time, and mean, spread and range of each angle. Optionally writes a CSV (one row per frame) and the full measurements as JSON lines.",
             json!({"video": string("The video file."),
                    "config": string("Config whose markers and settings to use (default: the video's own markers, or the defaults)."),
-                   "method": {"type": "string", "enum": ["robust", "classic"], "description": "Override the wing detector: robust (ignores legs and antennae) or classic (Kinefly's strongest edge)."},
+                   "method": {"type": "string", "enum": ["robust", "classic", "centroid"], "description": "Override the wing detector: robust (ignores legs and antennae), classic (Kinefly's strongest edge) or centroid."},
                    "frames": integer("Stop after this many frames."),
                    "csv": string("Write per-frame angles here."),
                    "jsonl": string("Write full measurements here."),
                    "video_markers": boolean("Use the video's own markers (a .toml beside it) even when a config is given.")}),
             &["video"],
             false,
+            false,
+        ),
+        tool(
+            "evaluate_tracking",
+            "Evaluate tracking accuracy and speed",
+            "Run deterministic synthetic ground-truth intrusion evaluation (clean, legs_kicks, antennae, reaching_legs, faint_wings, or all) or evaluate an offline video file, reporting error percentiles (median, p95, max, >4° count) and µs/frame speed.",
+            json!({"video": string("Optional video file to evaluate; omit to run synthetic ground-truth scenarios."),
+                   "scenario": {"type": "string", "enum": ["clean", "legs_kicks", "antennae", "reaching_legs", "faint_wings", "all"], "description": "Synthetic intrusion scenario (default legs_kicks)."},
+                   "config": string("Optional config name or path."),
+                   "method": {"type": "string", "enum": ["robust", "classic", "centroid"], "description": "Detector method (default robust)."},
+                   "frames": integer("Frames to evaluate (default 180 for synthetic, full video for video)."),
+                   "subtract_background": boolean("Use background subtraction in synthetic evaluation (default true)."),
+                   "noise": number("Override synthetic Gaussian sensor noise in gray levels."),
+                   "csv": string("With video: optional CSV output path."),
+                   "jsonl": string("With video: optional JSONL output path."),
+                   "video_markers": boolean("With video: use the video's own markers.")}),
+            &[],
+            true,
             false,
         ),
         tool(
@@ -1191,6 +2174,7 @@ pub fn tools() -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn base64_matches_rfc_4648_vectors() {
         for (plain, encoded) in [
@@ -1203,6 +2187,7 @@ mod tests {
             assert_eq!(base64(plain.as_bytes()), encoded);
         }
     }
+
     #[test]
     fn merge_patch_follows_rfc_7386() {
         let mut v = json!({"a": {"b": 1, "c": 2}, "d": [1, 2]});
@@ -1212,6 +2197,7 @@ mod tests {
         );
         assert_eq!(v, json!({"a": {"b": 5}, "d": [3], "e": "x"}));
     }
+
     #[test]
     fn every_tool_has_a_closed_schema_and_a_description() {
         for tool in tools() {
