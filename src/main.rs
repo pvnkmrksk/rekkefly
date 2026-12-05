@@ -683,11 +683,18 @@ fn run() -> Result<()> {
                 "{}",
                 serde_json::json!({
                     "frames": state.frames,
+                    "frames_skipped": state.frames_skipped,
                     "source": state.source,
+                    "source_kind": state.source_kind,
+                    "session_id": state.session_id,
+                    "camera_serial": state.camera_serial,
+                    "camera_hardware_id": state.camera_hardware_id,
+                    "camera_port_id": state.camera_port_id,
                     "seconds": seconds,
                     "frames_per_second": state.frames as f64 / seconds.max(1e-9),
                     "udp_dropped": state.udp_dropped,
                     "zmq_dropped": state.zmq_dropped,
+                    "zmq_subscribers": state.zmq_subscribers,
                     "recording": {
                         "written": state.recording.written,
                         "accepted": state.recording.accepted,

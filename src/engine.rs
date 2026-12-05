@@ -92,7 +92,12 @@ fn extract_camera_identity(
     if !is_camera {
         return (None, None, None);
     }
-    let mut serial = None;
+    let mut serial = match &config.source {
+        SourceConfig::Camera {
+            serial: Some(s), ..
+        } if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        _ => None,
+    };
     let mut hardware_id = None;
     let mut port_id = None;
 
@@ -145,6 +150,7 @@ fn extract_camera_identity(
         let matched = cameras.into_iter().find(|entry| {
             (hardware_id.is_some() && entry.hardware_id == hardware_id)
                 || (port_id.is_some() && entry.port_id == port_id)
+                || (serial.is_some() && !entry.hardware_id_ambiguous && entry.serial == serial)
                 || (!entry.id.is_empty() && header.contains(&format!("({})", entry.id)))
         });
         if let Some(entry) = matched {
@@ -153,6 +159,9 @@ fn extract_camera_identity(
             }
             if port_id.is_none() {
                 port_id = entry.port_id.clone();
+            }
+            if serial.is_none() {
+                serial = entry.serial.clone();
             }
             if serial.is_none()
                 && let Some(hw) = &hardware_id
@@ -282,7 +291,7 @@ enum Command {
     SaveBackground,
     LoadBackground,
     DemoBackground,
-    Record(bool),
+    Record(bool, RecordingStartOptions),
     RecordTo(PathBuf, RecordingStartOptions, mpsc::SyncSender<Result<()>>),
     StopRecordIf(PathBuf, String, mpsc::SyncSender<Result<()>>),
     Pause(bool),
@@ -490,8 +499,14 @@ impl Engine {
             .context("Acquisition has stopped")
     }
     pub fn record(&self, enabled: bool) -> Result<()> {
+        self.record_with_options(enabled, RecordingStartOptions::default())
+    }
+    pub fn record_with_options(&self, enabled: bool, options: RecordingStartOptions) -> Result<()> {
+        if enabled {
+            options.validate()?;
+        }
         self.sender
-            .send(Command::Record(enabled))
+            .send(Command::Record(enabled, options))
             .context("Acquisition has stopped")
     }
     pub fn record_to(&self, directory: PathBuf) -> Result<()> {
@@ -747,6 +762,7 @@ fn run(
     let mut reconnecting = false;
     let mut owned_recording_root = None;
     let mut subscribers: Vec<mpsc::SyncSender<Measurement>> = Vec::new();
+    let mut reusable_measurement = Measurement::default();
     {
         let mut s = state.lock().unwrap();
         s.message = if s.fallback.is_some() {
@@ -796,7 +812,7 @@ fn run(
                         capture_bg = true;
                         Ok(())
                     }
-                    Command::RecordTo(_, _, _) | Command::Record(true) if sample => {
+                    Command::RecordTo(_, _, _) | Command::Record(true, _) if sample => {
                         Err(anyhow::anyhow!(
                             "Recording is off while the sample plays; connect the camera and Restart"
                         ))
@@ -951,16 +967,20 @@ fn run(
                             Ok(())
                         }
                     }
-                    Command::Record(enabled) => {
+                    Command::Record(enabled, options) => {
                         if enabled && recorder.as_ref().is_none_or(|r| !r.accepting()) {
                             if let Some(old) = recorder.take() {
                                 draining.push(old);
                             }
                             owned_recording_root = None;
+                            let mut recording_config = config.clone();
+                            if let Some(fmt) = options.format_override {
+                                recording_config.recording.format = fmt;
+                            }
                             Recorder::start_with_options(
-                                &config,
+                                &recording_config,
                                 &path,
-                                RecordingStartOptions::default(),
+                                options,
                                 make_provenance(
                                     &session_id,
                                     actual_source_kind,
@@ -1181,15 +1201,20 @@ fn run(
                     1.0 / (0.95 / fps + 0.05 * dt)
                 };
             }
-            let mut measurement = tracker.process(&raw, background.as_ref(), elapsed)?;
-            measurement.capture_fps = fps;
-            if !sample && !publisher.send(&measurement)? {
+            tracker.process_into(
+                &raw,
+                background.as_ref(),
+                elapsed,
+                &mut reusable_measurement,
+            )?;
+            reusable_measurement.capture_fps = fps;
+            if !sample && !publisher.send(&reusable_measurement)? {
                 dropped += 1;
             }
             if !subscribers.is_empty() {
                 subscribers.retain(|s| {
                     !matches!(
-                        s.try_send(measurement.clone()),
+                        s.try_send(reusable_measurement.clone()),
                         Err(mpsc::TrySendError::Disconnected(_))
                     )
                 });
@@ -1211,7 +1236,7 @@ fn run(
                 let snapshot = Arc::new(Snapshot {
                     frame: raw,
                     foreground,
-                    measurement,
+                    measurement: reusable_measurement.clone(),
                 });
                 let mut s = state.lock().unwrap();
                 s.latest = Some(snapshot);
@@ -1488,6 +1513,7 @@ mod tests {
         let (width, height, fps) = config.source.dimensions();
         config.source = SourceConfig::Camera {
             device: "usb:0c45:6366:M01:video:0".into(),
+            serial: None,
             width,
             height,
             fps,

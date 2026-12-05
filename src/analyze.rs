@@ -434,6 +434,8 @@ pub struct SyntheticEvalOptions {
     pub height: u32,
     pub method: Option<Method>,
     pub subtract_background: bool,
+    pub scenario: Option<String>,
+    pub noise: Option<f32>,
 }
 
 impl Default for SyntheticEvalOptions {
@@ -444,6 +446,8 @@ impl Default for SyntheticEvalOptions {
             height: 480,
             method: None,
             subtract_background: false,
+            scenario: None,
+            noise: None,
         }
     }
 }
@@ -471,13 +475,41 @@ fn error_percentiles(values: &mut [f32]) -> Value {
 /// Evaluate detector accuracy and speed against deterministic synthetic
 /// intrusion scenarios with known leading-edge ground truth.
 pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOptions) -> Value {
+    try_evaluate_synthetic(config, options).unwrap_or_else(|e| json!({ "error": format!("{e:#}") }))
+}
+
+/// Fallible variant of [`evaluate_synthetic`] validating scenario names.
+pub fn try_evaluate_synthetic(
+    config: Option<&Config>,
+    options: &SyntheticEvalOptions,
+) -> Result<Value> {
     let frames = options.frames.clamp(1, 10_000);
-    let width = options.width.clamp(64, 4096);
-    let height = options.height.clamp(64, 4096);
-    let base = SceneOptions::default();
-    let suite: [(&str, SceneOptions, bool); 6] = [
+    let (default_w, default_h) = config
+        .map(|c| {
+            let (w, h, _) = c.source.dimensions();
+            (w, h)
+        })
+        .unwrap_or((options.width, options.height));
+    let width = if options.width == 640 && config.is_some() {
+        default_w
+    } else {
+        options.width
+    }
+    .clamp(64, 4096);
+    let height = if options.height == 480 && config.is_some() {
+        default_h
+    } else {
+        options.height
+    }
+    .clamp(64, 4096);
+    let mut base = SceneOptions::default();
+    if let Some(n) = options.noise.filter(|v| v.is_finite()) {
+        base.noise = n.clamp(0.0, 64.0);
+    }
+    let full_suite: [(&str, &str, SceneOptions, bool); 6] = [
         (
             "clean_flight",
+            "clean",
             SceneOptions {
                 antennae: false,
                 legs: false,
@@ -486,9 +518,10 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
             },
             false,
         ),
-        ("legs_and_kicks", base.clone(), false),
+        ("legs_and_kicks", "legs_kicks", base.clone(), false),
         (
             "antennae_in_sector",
+            "antennae",
             SceneOptions {
                 leg_kicks: false,
                 ..base.clone()
@@ -497,6 +530,7 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         ),
         (
             "front_legs_reaching",
+            "reaching_legs",
             SceneOptions {
                 reaching_legs: true,
                 ..base.clone()
@@ -505,6 +539,7 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         ),
         (
             "faint_wings_and_legs",
+            "faint_wings",
             SceneOptions {
                 wing_contrast: 0.06,
                 ..base.clone()
@@ -513,9 +548,10 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         ),
         (
             "noisy_faint_reaching",
+            "noisy_faint_reaching",
             SceneOptions {
                 wing_contrast: 0.07,
-                noise: 3.0,
+                noise: options.noise.unwrap_or(3.0).clamp(0.0, 64.0),
                 reaching_legs: true,
                 ..base
             },
@@ -523,42 +559,69 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         ),
     ];
 
+    let selected: Vec<(String, SceneOptions, bool)> = match options
+        .scenario
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+    {
+        None => full_suite
+            .into_iter()
+            .map(|(canonical, _, opts, wide)| (canonical.to_owned(), opts, wide))
+            .collect(),
+        Some(req) => {
+            let matched: Vec<_> = full_suite
+                .into_iter()
+                .filter(|(canonical, alias, _, _)| *canonical == req || *alias == req)
+                .map(|(_, _, opts, wide)| (req.to_owned(), opts, wide))
+                .collect();
+            ensure!(
+                !matched.is_empty(),
+                "Unknown scenario {req:?}; choose clean, legs_kicks, antennae, reaching_legs, faint_wings, noisy_faint_reaching, or all"
+            );
+            matched
+        }
+    };
+
     let mut all_wing_errors = Vec::new();
     let mut all_lr_errors = Vec::new();
     let mut all_times_us = Vec::new();
     let mut total_wrong = 0usize;
     let mut total_missing = 0usize;
-    let suite_len = suite.len();
+    let suite_len = selected.len();
     let mut scenario_rows = Vec::with_capacity(suite_len);
     let wall_start = Instant::now();
     let mut used_methods = [Method::WingBlur; 2];
 
-    for (name, scene_opts, wide) in suite {
+    for (name, scene_opts, wide) in selected {
         let scene = Scene::new(width, height, scene_opts);
         let mut c = config.cloned().unwrap_or_else(Config::demo);
-        scene.configure(&mut c);
-        let scale = width as f32 / 640.0;
-        let reach = if wide { 100.0 } else { 85.0 };
-        for (i, s) in [&mut c.tracking.left, &mut c.tracking.right]
-            .into_iter()
-            .enumerate()
-        {
-            s.enabled = true;
-            s.start_deg = if i == 0 { 135.0 } else { -reach };
-            s.span_deg = 45.0 + reach;
-            s.inner_radius = 55.0 * scale;
-            s.outer_radius = 185.0 * scale;
-            if let Some(method) = options.method {
-                s.method = method;
-            }
-            if config.is_none() {
+        if config.is_none() {
+            scene.configure(&mut c);
+            let scale = width as f32 / 640.0;
+            let reach = if wide { 100.0 } else { 85.0 };
+            for (i, s) in [&mut c.tracking.left, &mut c.tracking.right]
+                .into_iter()
+                .enumerate()
+            {
+                s.enabled = true;
+                s.start_deg = if i == 0 { 135.0 } else { -reach };
+                s.span_deg = 45.0 + reach;
+                s.inner_radius = 55.0 * scale;
+                s.outer_radius = 185.0 * scale;
+                if let Some(method) = options.method {
+                    s.method = method;
+                }
                 s.threshold = 0.0;
                 s.max_edges = 2;
                 s.primary_edge = PrimaryEdge::Strongest;
             }
+            c.tracking.head.enabled = false;
+            c.tracking.abdomen.enabled = false;
+        } else if let Some(method) = options.method {
+            c.tracking.left.method = method;
+            c.tracking.right.method = method;
         }
-        c.tracking.head.enabled = false;
-        c.tracking.abdomen.enabled = false;
         c.tracking.subtract_background = options.subtract_background;
         used_methods = [c.tracking.left.method, c.tracking.right.method];
 
@@ -567,8 +630,10 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         let mut wing_errors = Vec::with_capacity(frames as usize * 2);
         let mut lr_errors = Vec::with_capacity(frames as usize);
         let mut times_us = Vec::with_capacity(frames as usize);
+        let mut stats: [Accumulator; 3] = Default::default();
         let mut missing = 0usize;
         let mut m = Measurement::default();
+        let scenario_start = Instant::now();
 
         for k in 0..frames {
             let t = k as f32 / 30.0;
@@ -583,6 +648,9 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
                 continue;
             }
             times_us.push(m.processing_us);
+            stats[0].add(m.left.angle_rad);
+            stats[1].add(m.right.angle_rad);
+            stats[2].add(m.left_minus_right_rad);
             for (wing, part) in [&m.left, &m.right].into_iter().enumerate() {
                 match part.angle_rad {
                     Some(a) => wing_errors.push((a - truth.front[wing]).abs().to_degrees()),
@@ -594,6 +662,7 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
                 lr_errors.push((lr - truth_lr).abs().to_degrees());
             }
         }
+        let scenario_secs = scenario_start.elapsed().as_secs_f64();
 
         let wrong = wing_errors.iter().filter(|&&e| e > 4.0).count() + missing;
         total_wrong += wrong;
@@ -602,20 +671,44 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         all_lr_errors.extend_from_slice(&lr_errors);
         all_times_us.extend_from_slice(&times_us);
 
-        let mean_us = if times_us.is_empty() {
-            0.0
+        let wing_pct = error_percentiles(&mut wing_errors);
+        let lr_pct = error_percentiles(&mut lr_errors);
+        let round1 = |v: f64| (v * 10.0).round() / 10.0;
+        let (mean_us, p99_us, max_us) = if times_us.is_empty() {
+            (0.0, 0.0, 0.0)
         } else {
-            times_us.iter().map(|&u| u as f64).sum::<f64>() / times_us.len() as f64
+            let mean = times_us.iter().map(|&u| u as f64).sum::<f64>() / times_us.len() as f64;
+            times_us.sort_by(f32::total_cmp);
+            let p99 = times_us[((times_us.len() - 1) as f64 * 0.99).round() as usize] as f64;
+            let max = *times_us.last().unwrap() as f64;
+            (round1(mean), round1(p99), round1(max))
         };
+        let [left_stats, right_stats, lr_stats] = stats.map(|s| s.stats());
         scenario_rows.push(json!({
             "scenario": name,
             "frames": frames,
             "wing_samples": frames * 2,
+            "wing_observations": frames * 2,
             "wrong_over_4_deg": wrong,
             "missing": missing,
-            "wing_error_deg": error_percentiles(&mut wing_errors),
-            "left_minus_right_error_deg": error_percentiles(&mut lr_errors),
-            "mean_processing_us": (mean_us * 10.0).round() / 10.0,
+            "median_error_deg": wing_pct["median_deg"],
+            "p95_error_deg": wing_pct["p95_deg"],
+            "worst_error_deg": wing_pct["max_deg"],
+            "wing_error_deg": wing_pct,
+            "left_minus_right_error_deg": lr_pct,
+            "mean_processing_us": mean_us,
+            "timing": Timing {
+                frames_per_second: round1(frames as f64 / scenario_secs.max(1e-9)),
+                seconds: (scenario_secs * 1000.0).round() / 1000.0,
+                mean_us,
+                p99_us,
+                max_us,
+            },
+            "angles_deg": {
+                "left": left_stats,
+                "right": right_stats,
+                "left_minus_right": lr_stats,
+            },
         }));
     }
 
@@ -642,7 +735,8 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         })
     };
 
-    json!({
+    Ok(json!({
+        "mode": "synthetic_ground_truth",
         "frames_per_scenario": frames,
         "total_frames": total_frames,
         "width": width,
@@ -655,7 +749,7 @@ pub fn evaluate_synthetic(config: Option<&Config>, options: &SyntheticEvalOption
         "left_minus_right_error_deg": error_percentiles(&mut all_lr_errors),
         "timing": timing,
         "scenarios": scenario_rows,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -740,6 +834,7 @@ mod tests {
             height: 240,
             method: Some(Method::WingBlur),
             subtract_background: false,
+            ..Default::default()
         };
         let report = evaluate_synthetic(None, &opts);
         assert_eq!(report["wrong_over_4_deg"], 0, "{report}");

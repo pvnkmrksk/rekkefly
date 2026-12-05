@@ -6,8 +6,8 @@ Security fixes go into the latest release. Please update before reporting.
 
 | Version | Supported |
 | --- | --- |
-| 0.6.x (Rekkefly) | Yes |
-| 0.5.x (Rekke) and older | No |
+| 0.7.x (Rekkefly) | Yes |
+| 0.6.x (Rekkefly) and older | No |
 
 ## Reporting a vulnerability
 
@@ -30,10 +30,12 @@ Knowing what is reachable helps judge a report:
   other computer needs it, and keep rigs on a trusted network.
 - **UDP output** (`output.bind` → `output.target`). It sends measurements and
   never reads from the socket.
-- **MCP server** (`rekkefly mcp`). It talks only over the standard input and
-  output of the process that started it, never over the network. Its tools can
-  write configs and files that the user running it can write. Give it to agents
-  you trust as you would a terminal.
+- **MCP server** (`rekkefly mcp`). It talks over the standard input and output
+  of the process that started it, and bridges to open GUI windows on the same
+  machine over an authenticated loopback endpoint (`127.0.0.1` with a `0600`
+  per-process token receipt), never over the network. Its tools can write
+  configs and files that the user running it can write. Give it to agents you
+  trust as you would a terminal.
 - **Files it reads**: TOML configs, AVI and other video files (other formats
   through FFmpeg if it is installed), and PNG backgrounds. Crashes or hangs
   caused by malformed files are bugs worth reporting.

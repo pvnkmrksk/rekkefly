@@ -19,6 +19,8 @@ on:
       - "!LICENSE"
       # tests/docs.rs checks these against the program.
       - "book/src/reference/**"
+      - "book/src/guide/scripting.md"
+      - "book/src/guide/rigs.md"
       - "docs/mcp.md"
   pull_request:
     branches: [main]
@@ -36,6 +38,8 @@ on:
       - "!LICENSE"
       # tests/docs.rs checks these against the program.
       - "book/src/reference/**"
+      - "book/src/guide/scripting.md"
+      - "book/src/guide/rigs.md"
       - "docs/mcp.md"
   workflow_dispatch:
 permissions:
@@ -64,6 +68,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features gui -- -D warnings
+      - run: cargo clippy --locked --all-targets --no-default-features --features camera -- -D warnings
   test:
     name: Tests (${{ matrix.os }})
     strategy:
@@ -78,7 +84,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Linux system dependencies
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y pkg-config nasm clang libclang-dev libv4l-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev
+        run: sudo apt-get update && sudo apt-get install -y pkg-config nasm clang libclang-dev libv4l-dev libx11-dev libxi-dev libxrandr-dev libxcursor-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libegl1-mesa-dev libgl1-mesa-dri xvfb
       - name: Windows NASM
         if: runner.os == 'Windows'
         shell: pwsh
@@ -89,3 +95,8 @@ jobs:
       - name: Processing only, without the GUI and cameras
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features
+      - name: GUI screenshot smoke test under Xvfb
+        if: runner.os == 'Linux'
+        run: |
+          LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s "-screen 0 1280x900x24" cargo run --locked -- samples/bogong-moth.avi --loop --show plots --screenshot /tmp/ci-gui-smoke.png --screenshot-after 1.0
+          test -s /tmp/ci-gui-smoke.png

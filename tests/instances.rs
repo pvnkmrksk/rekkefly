@@ -386,6 +386,7 @@ fn recording_metadata_sync_sidecars_and_extended_live_commands_work_end_to_end()
     let (width, height, fps) = config.source.dimensions();
     config.source = rekkefly::config::SourceConfig::Camera {
         device: "usb:0c45:6366:M01:video:0".into(),
+        serial: None,
         width,
         height,
         fps,

@@ -20,31 +20,40 @@ and so on. Each window locks its config, so the same rig cannot be opened twice.
 
 ## Repeatable: every rig with one command
 
-Describe your rigs once in a **rig manifest**, `rigs.toml`:
+Describe your rigs once in a **rig manifest**, `rigs.toml`, including optional
+window tiling in `[layout]`:
 
 ```toml
+[layout]
+mode = "grid"              # "grid" (default), "cascade" or "free"
+gap = 6.0                  # spacing in logical points (optional columns, rows, monitor)
+
 [[rigs]]
-label = "left-arena"       # window title, logs, recording folders
-device = "0"               # first camera in `rekkefly --list-cameras`
+label = "VR1"              # VR1..VR16 default to ZMQ 9871..9886, UDP 5501..5516
+serial = "M01"             # exact USB camera serial from `rekkefly --list-cameras`
+slot = 0                   # 0-based grid cell
 zmq_port = 9871
 udp_port = 5501
 udp_target = "127.0.0.1:5601"
 
 [[rigs]]
-label = "right-arena"
-device = "/dev/v4l/by-id/usb-046d_HD_Pro_Webcam_C920_ABC123-video-index0"
+label = "VR2"
+serial = "M02"
+slot = 1
 zmq_port = 9872
 udp_port = 5502
 udp_target = "127.0.0.1:5602"
 record = true              # this rig records from the start
 ```
 
-Then start them all:
+Then start or validate them all:
 
 ```sh
-rekkefly --rigs rigs.toml                     # one window per rig
-rekkefly --rigs rigs.toml --headless --record # no windows, record everything
-rekkefly --rigs rigs.toml --demo              # dry run with simulated flies
+rekkefly --rigs rigs.toml                       # one tiled window per rig
+rekkefly --rigs rigs.toml --grid 2x2            # override grid dimensions for this run
+rekkefly --rigs rigs.toml --dry-run --json      # validate ports, cameras & tile plan without capture
+rekkefly --rigs rigs.toml --headless --record   # no windows, record everything
+rekkefly --rigs rigs.toml --demo                # test layout and outputs with simulated flies
 ```
 
 ```text
@@ -55,12 +64,25 @@ Press Ctrl+C to stop every rig.
 
 ### Manifest keys
 
+**`[layout]`** (optional window arrangement for GUI launches):
+
 | Key | Meaning |
 | --- | --- |
-| `label` | Name in the window title, logs and recording folders |
+| `mode` | `"grid"` (default nearest-square `ceil(sqrt(N))` tiles), `"cascade"` or `"free"` |
+| `columns` / `rows` | Optional fixed grid dimensions (`1–16`); omitted values auto-size to fit all slots |
+| `monitor` | Target display index (`0` = primary) |
+| `gap` | Spacing between adjacent tiles in logical points (default `6.0`, `0–64`) |
+
+**`[[rigs]]`** entries:
+
+| Key | Meaning |
+| --- | --- |
+| `label` | Name in the window title, logs and recording folders (`VR1`..`VR16` map to canonical ports `9871..9886`) |
 | `config` | The rig's own settings file. Default `<label>.toml` beside `rigs.toml`. It is **created on first launch** if missing |
-| `device` | Camera: `"auto"`, a number, a device path, or part of the camera's name ([choosing cameras](cameras.md#choosing-a-camera)) |
+| `serial` | Exact USB hardware serial number from `rekkefly --list-cameras` (recommended across all OSes) |
+| `device` | Camera selector fallback: `"auto"`, a `usb:…` / `usb-port:…` ID, a number, a device path, or a unique camera name ([choosing cameras](cameras.md#choosing-a-camera)) |
 | `video` | Track a video file instead of a camera (path relative to `rigs.toml`) |
+| `slot` | Explicit 0-based grid tile slot (`0..N`); assigned sequentially if omitted |
 | `zmq_port` | Kinefly-format ZMQ publisher port |
 | `udp_port` / `udp_target` | Local sending port, and the `IP:port` destination for full UDP measurements |
 | `record` | Start recording when the rig starts |
@@ -92,9 +114,11 @@ Installed apps keep a ready-made `rigs.toml` next to your configs, so plain
 
 ## Planning a lab
 
-- **Cameras.** On Linux, use `/dev/v4l/by-id/...` paths so re-plugging cannot
-  swap rigs. On Mac and Windows, distinguishing part of each camera's name is
-  the most stable choice if the models differ.
+- **Cameras.** Bind each rig by `serial` (or `usb:…` / `usb-port:…` from
+  `rekkefly --list-cameras`) on macOS, Windows and Linux alike so re-plugging or
+  USB hub re-enumeration never swaps arenas. Preflight checks physical camera
+  assignments before launching children and fails closed if two rigs resolve to
+  the same camera or an ambiguous factory serial.
 - **Ports.** Give every rig its own ZMQ port and UDP sending port, and each
   experiment computer its own receiving port. The defaults count up from 9871,
   5501 and 5601.
@@ -106,5 +130,6 @@ Installed apps keep a ready-made `rigs.toml` next to your configs, so plain
 
 ## Agents
 
-The MCP tool `launch_rigs` starts every rig in a manifest, all or none, and
+The MCP tool `launch_rigs` starts every rig in a manifest, all or none,
+`control_rig` (`command = "arrange_grid"`) re-tiles open GUI windows live, and
 `stop_rig` stops them; see [AI agents](agents.md).

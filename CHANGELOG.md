@@ -7,6 +7,63 @@ change behaviour; such changes are listed under **Changed**).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
+### Added
+
+- Cross-OS USB camera hardware serial matching (`source.serial`, `--serial`,
+  `serial:<SERIAL>`, and `[[rigs]].serial`) via macOS `IOKit`
+  `IOUSBHostDevice`, Windows `CfgMgr32` parent USB device instances, and Linux
+  `sysfs`, with duplicate factory-serial detection (`hardware_id_ambiguous`)
+  automatically falling back to physical `usb-port:…` IDs in
+  `preferred_selector`.
+- Multi-instance window grid layout planner (`[layout]` in `rigs.toml`,
+  `--grid [CxR|auto|off]`, `--grid-slot SLOT/TOTAL`, `--window-size`,
+  `--window-position`, `--monitor`, `--dry-run [--json]`, `VR1`..`VR16`
+  canonical port presets, diagonal cascade on **New window**, and automatic OS
+  menu-bar/dock clamp refinement).
+- Live authenticated loopback Streamable HTTP MCP control server (`POST /mcp` on
+  `127.0.0.1:17871..17934` or `--control-bind`, with `0600` PID receipts) so
+  `rekkefly mcp` seamlessly discovers, inspects, screenshots, and controls
+  running GUI windows alongside headless rigs.
+- New MCP tools `list_instances`, `control_rig` (`pause`, `resume`, `step`,
+  `retry_camera`, `window_layout`, `arrange_grid`, `set_view`), `gui_inspect`
+  (`surfaces`, `screenshot`, `ui`), and `evaluate_tracking` (synthetic
+  ground-truth intrusion scenarios and video evaluation), plus O(1) indexed AVI
+  frame seek and `include_profiles` / `difference` in `snapshot`.
+- MATREX VR source provenance (`source_kind`, `source_fallback`, `session_id`)
+  on live ZMQ frames, trial `recording_metadata` and `recording_tuning.encoding`
+  support on `record_start`, atomic `recording.json` and monotonic/Unix-ns
+  `recording-events.jsonl` sync sidecars, `frames.jsonl` timestamp replay in
+  `rekkefly track`, and extended native mailbox commands (`step`,
+  `retry_camera`, `set_config`, `snapshot`).
+- GUI precision and multi-rig UX upgrades: compact tiles down to `96×96` logical
+  points, rig instance pill, `MATREX` and `REC MM:SS` badges, `ZMQ :9871 (N sub)`
+  subscriber count, non-occluding floating **Settings** inspector on compact
+  windows, primary degrees readout, contrast-halo wing edges and `L`/`R` hinge
+  tags, automatic **4× precision magnifier loupe**, **Pause / Step** controls,
+  32-step **Undo / Redo**, `.rekkefly/<stem>.view.json` presentation sidecar,
+  and serial-first camera picker with occupancy indicators.
+
+### Changed
+
+- Hardened the `wing_blur` detector with dual-scale prefix-sum shoulder scoring,
+  radius-aware inner-band morphological opening, valley-aware lobe splitting,
+  3-point parabolic sub-bin peak interpolation, zero steady-state capture-thread
+  heap allocations (`Tracker::process_into`), and pure IEEE-754 bit-exact
+  trigonometric math across macOS, Linux, and Windows.
+- Non-unique camera name selectors and shared physical cameras across rigs now
+  fail closed instead of risking silent arena swaps.
+
+### Fixed
+
+- Suppress all ZMQ, UDP, and JSONL outputs (`Outputs paused (sample)`) whenever
+  a GUI window falls back to the sample video due to a missing camera, and
+  re-enable them cleanly when **Retry camera** succeeds.
+- Rotate the selected edge into `angles_rad[0]` on `PrimaryEdge` polarity
+  fallback so ZMQ `KineflyMessage` angles always match `angle_rad`, and use
+  Welford's online algorithm for angle spread statistics.
+
 ## [0.6.6] - 2026-12-03
 
 ### Added
@@ -181,7 +238,8 @@ versions were called Wingtrace.
 - Kinefly Docker-compatible ZMQ output, full UDP measurements, a multi-rig
   launcher, lossless grayscale recording, and a live plot.
 
-[Unreleased]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.6...HEAD
+[Unreleased]: https://github.com/pvnkmrksk/rekkefly/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.6...v0.7.0
 [0.6.6]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.5...v0.6.6
 [0.6.2]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/pvnkmrksk/rekkefly/compare/v0.6.0...v0.6.1

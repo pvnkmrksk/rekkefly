@@ -27,7 +27,8 @@ These change the run, never the saved config:
 
 | Option | Overrides |
 | --- | --- |
-| `--device SEL` | The camera |
+| `--serial SERIAL` | Exact USB camera hardware serial for this run |
+| `--device SEL` | The camera (`auto`, hardware/port ID, index, path or unique name) |
 | `--video FILE` (or the `VIDEO` argument) | Track a video instead of the camera |
 | `--demo` | Use the simulated fly |
 | `--label NAME` | The window title, instance name and recording prefix |
@@ -36,6 +37,13 @@ These change the run, never the saved config:
 | `--udp-target IP:PORT` | The UDP receiver |
 | `--record` | Record from the start |
 | `--no-camera-fallback` | Require the configured camera to open; report an error instead of substituting sample footage |
+| `--grid [CxR\|auto\|off]` | Arrange GUI window(s) on a grid (e.g. `2x2`, `4x4`, `auto`, `off`) |
+| `--grid-slot SLOT/TOTAL` | Zero-based cell assignment in the grid (e.g. `0/4`) |
+| `--window-size WxH` | Logical inner window size in points (`96x96`–`8192x8192`) |
+| `--window-position X,Y` | Logical outer top-left position in points (allows negative multi-monitor coordinates) |
+| `--monitor INDEX` | Target display index (`0` = primary) |
+| `--control-bind IP:PORT` | Bind the live Streamable HTTP MCP control server to an explicit address |
+| `--dry-run` | Validate configuration or `--rigs` manifest and print the resolved plan (supports `--json`) without starting capture |
 
 ## Experiment recording control
 

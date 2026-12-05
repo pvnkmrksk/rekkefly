@@ -332,6 +332,8 @@ fn run_only_overrides_apply_but_are_never_saved() {
         udp_target: Some("10.0.0.5:6000".into()),
         record: true,
         note: None,
+        window_size: Some([480.0, 360.0]),
+        ..Default::default()
     };
     let mut running = overrides.apply(&saved);
     assert_eq!(running.instance, "arena 2");
@@ -369,6 +371,7 @@ fn example_markers_scale_into_any_frame_size_like_the_video_does() {
     let mut rig = Config {
         source: SourceConfig::Camera {
             device: "0".into(),
+            serial: None,
             width: 1280,
             height: 1024,
             fps: 100,

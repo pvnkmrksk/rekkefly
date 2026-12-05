@@ -15,13 +15,28 @@ process:
 recordings/rig-a-1791769898523379000-63855/
   video-0000.avi, video-0001.avi …   split at segment_mb (1 GiB) to stay within AVI limits
   frames.jsonl                       arrival time and camera sequence number of every frame
+  recording.json                     provenance, camera serial/port, clock anchor and trial metadata
+  recording-events.jsonl             monotonic + Unix-ns lifecycle events (start, pause, disconnect, stop)
+  completion.json                    written atomically after all writers drain on stop
   config.toml                        the settings used
   background.png                     the saved background, if any
 ```
 
 `frames.jsonl` has one line per recorded frame, so every frame can be matched to
 the measurements published while it was tracked (`sequence` and `timestamp_ns`
-in the [measurement format](../reference/measurements.md)).
+in the [measurement format](../reference/measurements.md)). When re-tracking a
+recorded segment with `rekkefly track` or MCP `track_video`, Rekkefly
+automatically replays the recorded hardware sequence numbers and nanosecond
+timestamps from a sibling `frames.jsonl` across multi-segment takes and camera
+disconnect gaps.
+
+`recording.json` (`schema_version: 1`) records `rekkefly_version`, `os`, `arch`,
+`pid`, `instance`, `take_id`, `session_id`, `source_kind`, `camera_serial`,
+`camera_hardware_id`, `camera_port_id`, `format`, `clock_anchor`
+(`started_unix_ns` and monotonic anchor), and optional `recording_metadata`.
+`recording-events.jsonl` flushes structured lifecycle events (`start`, `source`,
+`pause`, `resume`, `camera_disconnected`, `camera_reconnected`, `stop`) with
+both `unix_ns` and monotonic `elapsed_ns` for two-PC NTP/PTP synchronization.
 
 ## Formats
 
@@ -86,8 +101,12 @@ Its capabilities are `native-gui-control`, `per-take-finalization`, and
 [HejjéTrac's recording mailbox](https://github.com/pvnkmrksk/hejjetrak/blob/v0.5.3/docs/recording-mailbox.md).
 
 An automated `record_start` uses the fresh absolute `directory` supplied by
-the controller and records MJPEG inside its reported take directory. MATREX VR
-supplies a per-run, per-rig root such as
+the controller inside its reported take directory, honoring optional
+`recording_tuning.encoding` (`"configured"`, `"mjpeg"`, `"raw"` or `"png"`),
+`record_options` (`raw: true`, optional `debug`), and `recording_metadata`
+(`experiment_id`, `trial_id`, `trigger_id`, `trigger_unix_ns` as string or
+integer, and up to 32 `tags` key/value pairs persisted in `recording.json`).
+MATREX VR supplies a per-run, per-rig root such as
 `Companions/processes/takes/<run-id>/<rig-id>-<nonce>/` and archives the finalized
 take into the experiment’s media. Manual recording uses `recording.directory`.
 Wait for the first accepted frame. Repeating Start with the same active root
@@ -97,11 +116,15 @@ its exact launch root, plus a unique 32-hex-character `stop_request_id`.
 Completion reports the same ID as `control_stop_id`, frame counts, and the
 capture pause count, and `camera_disconnect_count`. Tracking continues after
 the recording writers drain. Stop can finalize an owned take during camera
-recovery. During an outage `frames.jsonl` shows the timestamp gap.
+recovery. During an outage `frames.jsonl` shows the timestamp gap and
+`recording-events.jsonl` records `camera_disconnected` and `camera_reconnected`.
 The stop command checks that the active recording belongs to that experiment.
 MATREX VR waits for `completion.json` with the matching stop ID, drained writers
-and equal accepted and written frame counts. The `start` and `pause` commands
-control acquisition. `record_start` and `record_stop` control the video take.
+and equal accepted and written frame counts. In addition to `status`,
+`record_start`, `record_stop`, `start`, and `pause`, `endpoint.json` advertises
+`step` (single-frame advance while paused), `retry_camera`, `set_config`
+(validated RFC 7386 merge patch), and `snapshot` (latest angles, edges, and
+optional base64 overlay JPEG).
 
 Set `--no-camera-fallback` when the experiment requires the configured camera.
 

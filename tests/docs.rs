@@ -1,9 +1,17 @@
 //! The documentation must match the program: its command-line help, its MCP
 //! tools and its configuration keys. Generated pages are compared with the
 //! committed ones; refresh them with `REKKEFLY_BLESS=1 cargo test --test docs`.
-use rekkefly::config::{Config, SourceConfig};
+use rekkefly::{
+    camera::CameraEntry,
+    config::{Config, SourceConfig},
+    rigs::{LayoutConfig, RigEntry, RigSet},
+    tiling::LayoutMode,
+};
 use serde_json::Value;
-use std::{path::Path, process::Command};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -139,21 +147,29 @@ fn every_mcp_tool_is_documented() {
 
 /// Dotted key paths of a serialized config; the four parts share one name.
 fn keys(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
-    if let toml::Value::Table(table) = value {
-        for (key, value) in table {
-            let path = if prefix.is_empty() {
-                key.clone()
-            } else {
-                format!("{prefix}.{key}")
-            };
-            keys(value, &path, out);
+    match value {
+        toml::Value::Table(table) => {
+            for (key, value) in table {
+                let path = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                keys(value, &path, out);
+            }
         }
-    } else {
-        let mut path = prefix.to_owned();
-        for part in ["left", "right", "head", "abdomen"] {
-            path = path.replace(&format!("tracking.{part}."), "tracking.<part>.");
+        toml::Value::Array(items) => {
+            for item in items {
+                keys(item, prefix, out);
+            }
         }
-        out.push(path);
+        _ => {
+            let mut path = prefix.to_owned();
+            for part in ["left", "right", "head", "abdomen"] {
+                path = path.replace(&format!("tracking.{part}."), "tracking.<part>.");
+            }
+            out.push(path);
+        }
     }
 }
 
@@ -161,6 +177,13 @@ fn keys(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
 fn every_config_key_is_documented() {
     let mut configs = vec![Config::default(), Config::demo()];
     for source in [
+        SourceConfig::Camera {
+            device: "auto".into(),
+            serial: Some("M01".into()),
+            width: 640,
+            height: 480,
+            fps: 30,
+        },
         SourceConfig::Video {
             path: "trial.avi".into(),
             width: 640,
@@ -192,8 +215,68 @@ fn every_config_key_is_documented() {
             }
         }
     }
+
+    let manifest = RigSet {
+        layout: LayoutConfig {
+            mode: LayoutMode::Grid,
+            columns: Some(2),
+            rows: Some(2),
+            monitor: Some(0),
+            gap: 6.0,
+        },
+        rigs: vec![RigEntry {
+            label: Some("VR1".into()),
+            config: Some(PathBuf::from("camera-a.toml")),
+            device: Some("0".into()),
+            serial: Some("M01".into()),
+            video: Some(PathBuf::from("sample.avi")),
+            slot: Some(0),
+            zmq_port: Some(9871),
+            udp_port: Some(5501),
+            udp_target: Some("127.0.0.1:5601".into()),
+            enabled: true,
+            record: true,
+        }],
+    };
+    let mut manifest_keys = Vec::new();
+    keys(
+        &toml::Value::try_from(&manifest).unwrap(),
+        "",
+        &mut manifest_keys,
+    );
+    for key in manifest_keys {
+        if !reference.contains(&format!("`{key}`")) && !missing.contains(&key) {
+            missing.push(key);
+        }
+    }
+
     assert!(
         missing.is_empty(),
         "book/src/reference/configuration.md does not document: {missing:?}"
     );
+}
+
+#[test]
+fn camera_list_json_fields_are_documented() {
+    let sample = CameraEntry {
+        position: 0,
+        name: "OV9281".into(),
+        id: "/dev/video0".into(),
+        serial: Some("M01".into()),
+        hardware_id: Some("usb:0c45:6366:M01:video:0".into()),
+        port_id: Some("usb-port:1-2:video:0".into()),
+        hardware_id_ambiguous: false,
+        backend_index: 0,
+    };
+    let serialized = serde_json::to_value(&sample).unwrap();
+    let obj = serialized
+        .as_object()
+        .expect("CameraEntry serializes to an object");
+    let scripting = read("book/src/guide/scripting.md");
+    for field in obj.keys() {
+        assert!(
+            scripting.contains(&format!("`{field}`")),
+            "book/src/guide/scripting.md does not document --list-cameras --json field `{field}`"
+        );
+    }
 }

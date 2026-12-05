@@ -170,6 +170,10 @@ fn an_agent_can_configure_run_watch_and_stop_a_rig() {
     let status = client.call("rig_status", json!({"rig": "agent-run"}));
     assert!(status["angles_deg"]["left"].is_number(), "{status}");
     assert!(status["frames"].as_u64().unwrap() > 0);
+    assert_eq!(status["source_kind"], "demo");
+    assert_eq!(status["source_fallback"], false);
+    assert_eq!(status["session_id"].as_str().unwrap().len(), 32);
+    assert!(status["outputs"]["zmq_subscribers"].is_u64());
     let listed = client.call("list_configs", json!({}));
     assert_eq!(listed["configs"][0]["status"], "running here as agent-run");
     let reply = client.request(
@@ -253,6 +257,15 @@ fn an_agent_can_configure_run_watch_and_stop_a_rig() {
     let take_dir = Path::new(rec_started["recording"]["directory"].as_str().unwrap());
     assert!(take_dir.starts_with(&rec_dir));
     assert!(take_dir.join("recording_metadata.json").is_file());
+    assert!(take_dir.join("recording.json").is_file());
+    assert!(take_dir.join("recording-events.jsonl").is_file());
+    let rec_manifest: Value =
+        serde_json::from_slice(&std::fs::read(take_dir.join("recording.json")).unwrap()).unwrap();
+    assert_eq!(
+        rec_manifest["recording_metadata"]["tags"]["experimenter"],
+        "agent"
+    );
+    assert_eq!(rec_manifest["recording_metadata"]["tags"]["fly_id"], "7");
     let rec_stopped = client.call("record", json!({"rig": "agent-run", "enabled": false}));
     assert_eq!(rec_stopped["recording"]["active"], false);
     assert_eq!(rec_stopped["recording"]["finalized"], true);

@@ -2,11 +2,19 @@
 
 `rekkefly mcp` is a [Model Context Protocol](https://modelcontextprotocol.io)
 server. Any MCP client (Claude Code, Claude Desktop, Cursor, VS Code and others)
-can then run your rigs. It can find cameras, edit rig configs, start and stop
-tracking, read live wing angles, measure a trial and look at the tracking
-overlay, all without a window. It speaks newline-delimited JSON-RPC 2.0 on
-stdin and stdout (the MCP stdio transport) and accepts protocol versions
-2024-11-05 through 2025-11-25.
+can then run your rigs: discover cameras by hardware serial, inspect and control
+both headless rigs and **live running GUI windows**, edit rig configs, arrange
+multi-rig window grids, read live wing angles, measure trials, inspect angular
+profiles and overlay snapshots, and evaluate detector accuracy on videos or
+synthetic ground truth. It speaks newline-delimited JSON-RPC 2.0 on stdin and
+stdout (the MCP stdio transport) and accepts protocol versions 2024-11-05
+through 2025-11-25.
+
+Each Rekkefly GUI window also runs an authenticated loopback Streamable HTTP
+MCP endpoint (`POST /mcp`, port `17871..17934` or `--control-bind IP:PORT`) and
+writes a `0600` receipt in `<user-config-dir>/mcp/<PID>.json`. `rekkefly mcp`
+automatically discovers those receipts, pruning dead PIDs, so agents can inspect
+and adjust live open windows without restarting them.
 
 ## Connect a client
 
@@ -47,26 +55,34 @@ JSON settings, for example Claude Desktop's `claude_desktop_config.json`:
 Config names without a folder (`camera-a`, `bogong-moth`) are looked up in the
 folder Rekkefly itself uses: the user configs of an installed app, a portable
 folder's `configs/`, or `configs/` in a clone. Pass `--config-dir DIR` to use
-another folder. Rigs started over MCP hold the same per-config lock as windows,
-so an agent cannot open a rig that is already open in the GUI, and the reverse.
+another folder. Rigs started headless over MCP hold the same per-config lock as windows, while
+configs already open in a GUI window are bridged live through that window's
+authenticated local control server so `get_config`, `update_config`,
+`rig_status`, `control_rig`, `gui_inspect`, `record`, `save_background`,
+`snapshot`, and `stop_rig` stay synchronized with the window's in-memory state,
+Undo history, and autosaver.
 
 ## Tools
 
 | Tool | What it does | Changes anything |
 | --- | --- | --- |
-| `list_cameras` | Cameras and the numbers to use as `device` | No |
-| `list_configs` | Every rig config with its source, outputs and whether it runs; rig manifests | No |
-| `get_config` | A config as JSON and as its commented TOML | No |
-| `update_config` | Change fields with a JSON merge patch, validated, saved with comments kept; applied live to a running rig | Writes the config |
-| `start_rig` | Track headless with a config; run-only `device`, `video`, `demo`, `label`, ports, `record` | Opens the camera, binds ports |
-| `launch_rigs` | Every rig in `rigs.toml`, all or none | Same, per rig |
-| `rig_status` | Frames, rate, tracking time, latest angles, recording, outputs | No |
+| `list_cameras` | Cameras (`cameras`) and structured `devices` (`serial`, `hardware_id`, `port_id`, `hardware_id_ambiguous`, `preferred_selector`, `in_use_by`) | No |
+| `list_configs` | Every rig config with its source, outputs, headless/GUI status, and rig manifests (`rigs.toml` + `[layout]`) | No |
+| `list_instances` | Discover all live GUI windows and headless MCP rigs (`pid`, `instance`, `config_path`, `url`, `status`) | No |
+| `get_config` | A config as JSON and as its commented TOML (reads live in-memory state if open in GUI) | No |
+| `update_config` | Change fields with an RFC 7386 JSON merge patch, validated, saved with comments kept; applied live to headless or GUI rigs | Writes the config |
+| `start_rig` | Track headless with a config; run-only `serial`, `device`, `video`, `demo`, `label`, ports, `record` | Opens the camera, binds ports |
+| `launch_rigs` | Every enabled rig in `rigs.toml`, all or none | Same, per rig |
+| `rig_status` | Frames, skipped frames, rate, tracking time, latest angles, provenance (`session_id`, `camera_serial`), recording, outputs (`zmq_subscribers`) | No |
+| `control_rig` | Operational commands (`pause`, `resume`, `start`, `stop`, `step`, `retry_camera`, `load_background`, `window_layout`, `arrange_grid`, `set_view`) | Controls runtime or window layout |
+| `gui_inspect` | Inspect GUI viewport `surfaces`, capture rendered window `screenshot` (PNG), or inject synthetic `ui` events (`click`, `drag`, `key`, `text`) | Sends UI input when `action = "ui"` |
 | `measure` | Every frame for N seconds: mean, spread and range of each angle; optional CSV | Writes the CSV if asked |
-| `snapshot` | A JPEG of the frame with the tracking drawn on it, plus its angles (live rig or any video frame) | No |
-| `record` | Start or stop recording | Writes video |
+| `snapshot` | Overlay JPEG + angles (live headless/GUI rig or O(1) indexed AVI seek); optional `include_profiles` and `difference` | No |
+| `record` | Start or stop recording (`directory`, `format`/`encoding`, `stop_request_id`, `recording_metadata`), polling up to 15 s for finalization | Writes video and sidecars |
 | `save_background` | Save the next frame as the background | Writes the background PNG |
-| `stop_rig` | Stop one rig or all, finishing recordings | |
-| `track_video` | Track a whole video as fast as possible; summary, optional CSV/JSONL | Writes CSV/JSONL if asked |
+| `stop_rig` | Stop one headless/GUI rig or all headless rigs started here, finishing recordings | Stops acquisition |
+| `track_video` | Track a whole video as fast as possible (replaying `frames.jsonl` timestamps when present); summary, optional CSV/JSONL | Writes CSV/JSONL if asked |
+| `evaluate_tracking` | Deterministic synthetic ground-truth intrusion evaluation (`clean`, `legs_kicks`, `antennae`, `reaching_legs`, `faint_wings`, `noisy_faint_reaching`, `all`) or video evaluation | Writes CSV/JSONL if asked |
 | `clip_video` | Cut a video into a smaller AVI (never overwrites) | Writes the new AVI |
 | `benchmark` | Tracking time per frame for a config | No |
 
@@ -115,6 +131,7 @@ The same operations are available to scripts:
 
 ```sh
 rekkefly --list-cameras --json
+rekkefly --rigs configs/rigs.toml --dry-run --json        # resolved rig & grid plan
 rekkefly track recording.avi --csv angles.csv --json     # summary as JSON
 rekkefly --config rig.toml --headless --frames 600 --json
 rekkefly --benchmark --json

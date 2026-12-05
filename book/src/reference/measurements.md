@@ -14,7 +14,7 @@ ever does.
 | `instance` | string | The rig's label |
 | `sequence` | integer | The source's frame number |
 | `timestamp_ns` | integer | When the frame arrived, nanoseconds since 1970 (host time, not a camera timestamp) |
-| `elapsed_ns` | integer | Time since the rig started, nanoseconds (0 in `rekkefly track`) |
+| `elapsed_ns` | integer | Time since the rig started, nanoseconds (replayed from `frames.jsonl` when present in `rekkefly track`, else synthesized from frame rate) |
 | `width`, `height` | integer | Processing size, pixels |
 | `capture_fps` | number | The source's measured frame rate (0 in `rekkefly track`) |
 | `processing_us` | number | Time spent tracking this frame, microseconds |
@@ -110,12 +110,22 @@ numbers as Python writes them (`0.0`, `1e-05`):
 {"timestamp_unix": 1700000000.125, "pitch": 0.0, "y": -0.5, "x": 0.25, "yaw": 0.75, "z": 0.0, "roll": 0.0, "frame_number": 77}
 ```
 
+When published by a live `Engine`, three additive provenance fields follow
+`frame_number` for MATREX VR `TrackerWireDecoder` compatibility while keeping all
+eight legacy fields in place:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `source_kind` | string | `"camera"`, `"video"`, `"demo"` or `"network"` |
+| `source_fallback` | boolean | Always `false` on published frames (outputs are disabled during GUI sample fallback) |
+| `session_id` | string | 32-hex identifier unique to this `Engine` launch |
+
 ## CSV from `rekkefly track`
 
 | Column | Meaning |
 | --- | --- |
-| `frame` | Frame index in the video |
-| `seconds` | The frame's time in the video |
+| `frame` | Frame index in the video (or hardware `sequence` when a sibling `frames.jsonl` is present) |
+| `seconds` | The frame's time in the video (replayed from `frames.jsonl` timestamps when present) |
 | `left_deg`, `right_deg` | Wing angles, degrees |
 | `left_minus_right_deg`, `left_plus_right_deg` | L − R and L + R, degrees |
 | `head_deg`, `abdomen_deg` | Head and abdomen angles, degrees |

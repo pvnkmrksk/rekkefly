@@ -17,29 +17,35 @@ Use a hardware ID, number, path or name as source.device:
   1: USB Camera (/dev/video2) (usb:0c45:6366:M02:video:0) (usb-port:0000:00:14.0:4.2:video:0)
 ```
 
-Add `--json` for structured `devices` entries with `hardware_id` and `port_id`. On a Mac use
+Add `--json` for structured `devices` entries with `serial`, `hardware_id`,
+`port_id`, `hardware_id_ambiguous`, and `preferred_selector`. On macOS, Linux
+and Windows alike, Rekkefly queries USB device descriptors (`IOKit` on macOS,
+`CfgMgr32` parent USB device instances on Windows, and `sysfs` on Linux) so
+hardware serial numbers survive USB port swaps and re-enumeration. On a Mac use
 `/Applications/Rekkefly.app/Contents/MacOS/rekkefly --list-cameras`.
 
 ## Choosing a camera
 
-Set `source.device` in the rig's config, pick a camera in **Settings → Camera /
-input**, or pass `--device` for one run:
+Set `source.serial` or `source.device` in the rig's config, pick a camera in
+**Settings → Camera / input**, or pass `--serial` / `--device` for one run:
 
 | Value | Meaning | Best for |
 | --- | --- | --- |
 | `"auto"` | The first camera that opens. Cameras in use by another rig or program are skipped | One camera |
-| `"usb:0c45:6366:M01:video:0"` | Exact Linux USB vendor, product, serial and capture-interface ID. Compatible with HejjéTrac | Fixed Linux rigs |
-| `"usb-port:0000:00:14.0:4.1:video:0"` | Exact Linux USB socket and capture interface | Cameras with duplicate or missing serials |
-| `"avfoundation:…"`, `"mediafoundation:…"` | Exact macOS or Windows camera ID supplied by the operating system | Fixed macOS and Windows rigs |
+| `source.serial = "M01"` or `"serial:M01"` | Exact USB hardware serial number across Linux, macOS and Windows | Multi-camera rigs with unique serials |
+| `"usb:0c45:6366:M01:video:0"` | Canonical USB vendor, product, serial and capture-interface ID (compatible with HejjéTrac) | Multi-interface or multi-rig USB cameras |
+| `"usb-port:…"` | Physical USB topology port on Linux, macOS or Windows | Identical cameras sharing a duplicate factory serial (e.g. `UC762`) |
+| `"avfoundation:…"`, `"mediafoundation:…"` | OS-native camera ID alias | Backward-compatible macOS and Windows configs |
 | `"0"`, `"1"`, … | The camera's position in `--list-cameras`, from 0 | Quick setups |
 | `/dev/v4l/by-id/usb-…-video-index0` | A Linux device path. Stays the same when cameras are re-plugged in another order | Fixed Linux rigs |
-| `"C920"` | Part of the camera's name | Rigs with different camera models |
+| `"C920"` | Exact serial match first, else unique case-insensitive camera name match (fails closed if multiple cameras match) | Rigs with different camera models |
 
-Selecting a listed camera in Settings uses its hardware ID when one is
-available. Save its configuration to keep that binding across launches.
-Missing or duplicate IDs fail exact selection. macOS and Windows IDs identify
-the device as seen by the operating system. Whether those IDs follow a
-camera across sockets depends on the system and camera.
+Selecting a listed camera in Settings uses `preferred_selector`: its canonical
+`usb:…` hardware ID when unique, or its physical `usb-port:…` ID when two
+connected cameras report the same factory dummy serial (`hardware_id_ambiguous = true`).
+Save its configuration to keep that binding across launches. Missing or
+duplicate IDs and non-unique model names fail closed so two arenas can never
+silently swap cameras.
 
 On Linux, USB cameras also create metadata-only `/dev/video*` nodes. Rekkefly
 lists only nodes that capture video, in number order, so `"1"` means the second
@@ -84,9 +90,11 @@ falls behind, the camera driver skips exposures; Rekkefly reports such gaps
 
 In a window opened without a camera, Rekkefly plays the
 [Bogong moth example](../getting-started/bogong-moth.md) with an amber banner,
-so you can work on the markers and settings. Click **Retry camera** after
-connecting one. Headless runs and rigs started from a manifest stop with an
-error instead.
+and **suppresses all live outputs** (closing the ZMQ PUB socket and emitting no
+UDP or JSONL measurements) so sample wingbeats can never be mistaken for live
+animal data. Click **Retry camera** after connecting one to open the camera and
+re-enable outputs automatically. Headless runs and rigs started from a manifest
+stop with an error instead.
 
 ## Reconnection after capture starts
 

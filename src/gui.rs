@@ -1,18 +1,27 @@
 use crate::{
     avi::VideoFormat,
-    config::{Config, Method, Overrides, Point, PrimaryEdge, SourceConfig, atomic_write},
+    config::{
+        Config, Method, Overrides, Point, PrimaryEdge, SourceConfig, atomic_write,
+        camera_source_with_serial,
+    },
     control::{self, Server as ControlServer, ServerOptions, SharedUiState, SurfaceInfo},
     engine::{Engine, Snapshot, StartOptions, State},
     geometry::{self, Handle, move_handle},
     overlay,
     persistence::Autosaver,
+    recording::{RecordingMetadata, RecordingStartOptions},
+    tiling::{
+        DEFAULT_GAP, GridSlot, GridSpec, MAX_WINDOW_DIMENSION, MIN_TILE_INNER, cascade_offset,
+        default_decorations, default_work_area, default_work_area_at, plan_slot,
+        refine_work_area_for_clamp,
+    },
     tracker::NAMES,
 };
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Stroke, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -180,6 +189,205 @@ fn is_precision_handle(handle: Handle) -> bool {
     matches!(handle, Handle::Hinge(_) | Handle::Head | Handle::Tail)
 }
 
+#[derive(Clone, Debug, Default)]
+struct WindowPlacement {
+    grid: Option<(GridSpec, GridSlot, f32)>,
+    explicit_size: Option<[f32; 2]>,
+    explicit_pos: Option<[f32; 2]>,
+    monitor: Option<usize>,
+    applied_monitor_size: Option<[f32; 2]>,
+    requested_outer: Option<[f32; 2]>,
+    clamp_checked: bool,
+}
+
+impl WindowPlacement {
+    fn from_overrides(o: &Overrides) -> Self {
+        let grid = match o.grid_spec {
+            Some(spec) if spec != GridSpec::Off => {
+                let slot = o.grid_slot.unwrap_or(GridSlot { slot: 0, total: 1 });
+                let gap = o.grid_gap.unwrap_or(DEFAULT_GAP);
+                Some((spec, slot, gap))
+            }
+            _ => None,
+        };
+        Self {
+            grid,
+            explicit_size: o.window_size,
+            explicit_pos: o.window_position,
+            monitor: o.monitor,
+            applied_monitor_size: None,
+            requested_outer: None,
+            clamp_checked: false,
+        }
+    }
+
+    fn initial_geometry(&self, os: &str) -> ([f32; 2], Option<[f32; 2]>) {
+        let fallback_monitor = [1920.0, 1080.0];
+        let origin = [self.monitor.unwrap_or(0) as f32 * fallback_monitor[0], 0.0];
+        let work_area = default_work_area_at(origin, fallback_monitor, os);
+        let decorations = default_decorations(os);
+        let planned = self
+            .grid
+            .and_then(|(spec, slot, gap)| plan_slot(work_area, spec, slot, decorations, gap));
+        let size = self
+            .explicit_size
+            .or_else(|| planned.map(|t| t.inner_size))
+            .unwrap_or([1000.0, 820.0]);
+        let pos = self
+            .explicit_pos
+            .or_else(|| planned.map(|t| t.outer_pos))
+            .or_else(|| {
+                self.monitor
+                    .filter(|&m| m > 0)
+                    .map(|_| [work_area.x + 32.0, work_area.y + 32.0])
+            });
+        (size, pos)
+    }
+
+    fn sync(&mut self, ctx: &egui::Context, os: &str) {
+        let (monitor_size, outer_rect, inner_rect) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.monitor_size, vp.outer_rect, vp.inner_rect)
+        });
+        let Some(mon) = monitor_size else {
+            return;
+        };
+        let mon_arr = [mon.x, mon.y];
+        let decorations = match (outer_rect, inner_rect) {
+            (Some(outer), Some(inner)) => [
+                (outer.width() - inner.width()).clamp(0.0, 64.0),
+                (outer.height() - inner.height()).clamp(0.0, 96.0),
+            ],
+            _ => default_decorations(os),
+        };
+        let origin = [self.monitor.unwrap_or(0) as f32 * mon_arr[0], 0.0];
+        let work_area = default_work_area_at(origin, mon_arr, os);
+
+        if let Some((spec, slot, gap)) = self.grid {
+            if self.applied_monitor_size != Some(mon_arr) {
+                self.applied_monitor_size = Some(mon_arr);
+                if let Some(tile) = plan_slot(work_area, spec, slot, decorations, gap) {
+                    let pos = self.explicit_pos.unwrap_or(tile.outer_pos);
+                    let size = self.explicit_size.unwrap_or(tile.inner_size);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                        pos[0], pos[1],
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                        size[0], size[1],
+                    )));
+                    self.requested_outer = Some(pos);
+                    self.clamp_checked = false;
+                }
+                return;
+            }
+
+            if !self.clamp_checked
+                && self.explicit_pos.is_none()
+                && let (Some(req), Some(outer)) = (self.requested_outer, outer_rect)
+            {
+                self.clamp_checked = true;
+                let obs = [outer.min.x, outer.min.y];
+                let refined = refine_work_area_for_clamp(work_area, req, obs);
+                if refined != work_area
+                    && let Some(tile) = plan_slot(refined, spec, slot, decorations, gap)
+                {
+                    let size = self.explicit_size.unwrap_or(tile.inner_size);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                        tile.outer_pos[0],
+                        tile.outer_pos[1],
+                    )));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                        size[0], size[1],
+                    )));
+                    self.requested_outer = Some(tile.outer_pos);
+                }
+            }
+        } else if self.applied_monitor_size.is_none() {
+            self.applied_monitor_size = Some(mon_arr);
+            if self.explicit_pos.is_none()
+                && let Some(m) = self.monitor.filter(|&m| m > 0)
+            {
+                let target_work = default_work_area_at([m as f32 * mon_arr[0], 0.0], mon_arr, os);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                    target_work.x + 32.0,
+                    target_work.y + 32.0,
+                )));
+            }
+        }
+    }
+}
+
+fn format_zmq_status(zmq_bind: &str, subscribers: usize) -> String {
+    let endpoint = match zmq_bind.rsplit_once(':') {
+        Some(("tcp://*" | "tcp://0.0.0.0" | "tcp://127.0.0.1", port)) => format!(":{port}"),
+        _ => zmq_bind.to_owned(),
+    };
+    format!("ZMQ {endpoint} ({subscribers} sub)")
+}
+
+fn format_camera_picker_entry(
+    entry: &crate::camera::CameraEntry,
+    occupied_by: Option<&str>,
+) -> String {
+    let base = match entry.serial.as_deref().filter(|s| !s.is_empty()) {
+        Some(serial) if entry.hardware_id_ambiguous => {
+            let loc = entry.port_id.as_deref().unwrap_or(entry.id.as_str());
+            if loc.is_empty() {
+                format!("{serial} [ambiguous serial → USB port] · {}", entry.name)
+            } else {
+                format!(
+                    "{serial} [ambiguous serial → USB port] · {loc} · {}",
+                    entry.name
+                )
+            }
+        }
+        Some(serial) => {
+            let loc = if !entry.id.is_empty() {
+                entry.id.as_str()
+            } else {
+                entry.port_id.as_deref().unwrap_or("")
+            };
+            if loc.is_empty() {
+                format!("{serial} · {}", entry.name)
+            } else {
+                format!("{serial} · {loc} · {}", entry.name)
+            }
+        }
+        None => {
+            if entry.id.is_empty() {
+                format!("{}: {}", entry.position, entry.name)
+            } else {
+                format!("{}: {} · {}", entry.position, entry.name, entry.id)
+            }
+        }
+    };
+    match occupied_by {
+        Some(owner) => format!("{base} (in use by {owner})"),
+        None => base,
+    }
+}
+
+fn parse_live_recording_options(args: &Value) -> Result<RecordingStartOptions, String> {
+    if let Ok(strict) = RecordingStartOptions::from_control_args(args) {
+        return Ok(strict);
+    }
+    let mut patched = args.clone();
+    if let Some(obj) = patched.as_object_mut()
+        && let Some(raw_meta) = obj.get("recording_metadata").cloned()
+        && !raw_meta.is_null()
+    {
+        let meta = RecordingMetadata::parse_flexible(&raw_meta).map_err(|e| format!("{e:#}"))?;
+        obj.insert(
+            "recording_metadata".into(),
+            serde_json::to_value(meta).map_err(|e| e.to_string())?,
+        );
+    }
+    RecordingStartOptions::from_control_args(&patched).map_err(|e| format!("{e:#}"))
+}
+
+type CameraQueryResult = Result<(Vec<crate::camera::CameraEntry>, HashMap<usize, String>), String>;
+
 pub struct App {
     /// The effective configuration: the saved file plus this run's overrides.
     config: Config,
@@ -205,6 +413,7 @@ pub struct App {
     last_handle: Option<Handle>,
     hovered_handle: Option<Handle>,
     loupe_active: bool,
+    loupe_rect: Option<Rect>,
     last_wing: usize,
     show_difference: bool,
     show_settings: bool,
@@ -214,7 +423,8 @@ pub struct App {
     applied_theme: Option<ThemeMode>,
     undo_stack: VecDeque<Config>,
     redo_stack: Vec<Config>,
-    step_until_frame: Option<u64>,
+    placement: WindowPlacement,
+    spawned_windows: usize,
     recording_started_at: Option<Instant>,
     confirm_close: bool,
     allow_close: bool,
@@ -222,8 +432,9 @@ pub struct App {
     status: String,
     restart_pending: bool,
     cameras: Vec<crate::camera::CameraEntry>,
+    occupied_cameras: HashMap<usize, String>,
     cameras_auto_queried: bool,
-    camera_query: Option<mpsc::Receiver<Result<Vec<crate::camera::CameraEntry>, String>>>,
+    camera_query: Option<mpsc::Receiver<CameraQueryResult>>,
     screenshot: Option<PathBuf>,
     screenshot_after: Duration,
     screenshot_requested: bool,
@@ -266,7 +477,10 @@ pub struct Launch {
 
 fn window_title(config: &Config) -> String {
     let source = match &config.source {
-        SourceConfig::Camera { device, .. } => format!("camera {device}"),
+        SourceConfig::Camera { device, serial, .. } => match serial {
+            Some(s) if !s.trim().is_empty() => format!("camera {}", s.trim()),
+            _ => format!("camera {device}"),
+        },
         SourceConfig::Video { path, .. } => std::path::Path::new(path)
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -355,14 +569,20 @@ pub fn launch(launch: Launch) -> eframe::Result<()> {
     let config = overrides.apply(&saved);
     let view_prefs = load_view_prefs(&path);
     let title = window_title(&config);
+    let placement = WindowPlacement::from_overrides(&overrides);
+    let (initial_size, initial_pos) = placement.initial_geometry(std::env::consts::OS);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(&title)
+        .with_app_id("rekkefly")
+        .with_inner_size(initial_size)
+        .with_min_inner_size([MIN_TILE_INNER, MIN_TILE_INNER])
+        .with_drag_and_drop(true)
+        .with_icon(app_icon());
+    if let Some(pos) = initial_pos {
+        viewport = viewport.with_position(pos);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(&title)
-            .with_app_id("rekkefly")
-            .with_inner_size([1000.0, 820.0])
-            .with_min_inner_size([160.0, 140.0])
-            .with_drag_and_drop(true)
-            .with_icon(app_icon()),
+        viewport,
         ..Default::default()
     };
     let app_title = title.clone();
@@ -372,8 +592,9 @@ pub fn launch(launch: Launch) -> eframe::Result<()> {
         Box::new(move |cc| {
             style_workspace(&cc.egui_ctx, view_prefs.theme);
             let wake_ctx = cc.egui_ctx.clone();
+            let explicit_bind = overrides.control_bind;
             let http_server = ControlServer::start(ServerOptions {
-                bind_addr: None,
+                bind_addr: explicit_bind,
                 instance: config.instance.clone(),
                 config_path: path.clone(),
                 receipt_directory: None,
@@ -386,6 +607,9 @@ pub fn launch(launch: Launch) -> eframe::Result<()> {
                     cc.egui_ctx
                         .add_plugin(control::gui_bridge::AgentUi::new(shared.clone()));
                     (Some(server), Some(shared))
+                }
+                Err(err) if explicit_bind.is_some() => {
+                    return Err(std::io::Error::other(format!("{err:#}")).into());
                 }
                 Err(err) => {
                     initial_status = format!("Live MCP endpoint off: {err:#}");
@@ -426,6 +650,7 @@ pub fn launch(launch: Launch) -> eframe::Result<()> {
                 last_handle: None,
                 hovered_handle: None,
                 loupe_active: false,
+                loupe_rect: None,
                 last_wing: 0,
                 show_difference: false,
                 show_settings: panels.iter().any(|p| p == "settings"),
@@ -433,7 +658,8 @@ pub fn launch(launch: Launch) -> eframe::Result<()> {
                 show_diagnostics: panels.iter().any(|p| p == "plots"),
                 undo_stack: VecDeque::new(),
                 redo_stack: Vec::new(),
-                step_until_frame: None,
+                placement,
+                spawned_windows: 0,
                 recording_started_at: None,
                 confirm_close: false,
                 allow_close: false,
@@ -441,6 +667,7 @@ pub fn launch(launch: Launch) -> eframe::Result<()> {
                 status: initial_status.clone(),
                 restart_pending: false,
                 cameras: Vec::new(),
+                occupied_cameras: HashMap::new(),
                 cameras_auto_queried: false,
                 camera_query: None,
                 screenshot,
@@ -553,7 +780,6 @@ impl App {
             return;
         };
         let currently_paused = engine.state().paused;
-        self.step_until_frame = None;
         match engine.pause(!currently_paused) {
             Ok(()) => {
                 self.status = if currently_paused {
@@ -570,16 +796,16 @@ impl App {
         let Some(engine) = &self.engine else {
             return;
         };
-        let state = engine.state();
-        self.step_until_frame = Some(state.frames.saturating_add(1));
-        if state.paused
-            && let Err(err) = engine.pause(false)
+        if !engine.state().paused
+            && let Err(err) = engine.pause(true)
         {
-            self.step_until_frame = None;
             self.status = format!("{err:#}");
             return;
         }
-        self.status = "Stepping 1 frame…".into();
+        match engine.step() {
+            Ok(()) => self.status = "Stepped 1 frame".into(),
+            Err(err) => self.status = format!("{err:#}"),
+        }
     }
 
     fn nudge_active_handle(&mut self, dx: f32, dy: f32) {
@@ -624,8 +850,57 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.camera_query = Some(rx);
         self.cameras_auto_queried = true;
+        let my_pid = std::process::id();
         std::thread::spawn(move || {
-            let result = crate::camera::list().map_err(|e| format!("{e:#}"));
+            let result = crate::camera::list()
+                .map(|cameras| {
+                    let mut occupied = HashMap::new();
+                    if !cameras.is_empty() {
+                        for receipt in control::discover_instances() {
+                            if receipt.pid == my_pid {
+                                continue;
+                            }
+                            let mut matched_pos = None;
+                            if let Ok(status) =
+                                control::Client::new(receipt.clone()).execute("status", json!({}))
+                                && status["source_kind"].as_str() == Some("camera")
+                                && status["source_fallback"].as_bool() != Some(true)
+                            {
+                                let hw = status["camera_hardware_id"].as_str();
+                                let port = status["camera_port_id"].as_str();
+                                let ser = status["camera_serial"].as_str();
+                                matched_pos = cameras
+                                    .iter()
+                                    .find(|c| {
+                                        (hw.is_some() && c.hardware_id.as_deref() == hw)
+                                            || (port.is_some() && c.port_id.as_deref() == port)
+                                            || (ser.is_some()
+                                                && !c.hardware_id_ambiguous
+                                                && c.serial.as_deref() == ser)
+                                    })
+                                    .map(|c| c.position);
+                            }
+                            if matched_pos.is_none()
+                                && let Ok(cfg) = Config::load(&receipt.config_path)
+                                && let SourceConfig::Camera { device, serial, .. } = &cfg.source
+                                && (!device.trim().eq_ignore_ascii_case("auto")
+                                    || serial.as_deref().is_some_and(|s| !s.trim().is_empty()))
+                                && let Ok(entry) = crate::camera::select_with_serial(
+                                    &cameras,
+                                    device,
+                                    serial.as_deref(),
+                                )
+                            {
+                                matched_pos = Some(entry.position);
+                            }
+                            if let Some(pos) = matched_pos {
+                                occupied.entry(pos).or_insert(receipt.instance);
+                            }
+                        }
+                    }
+                    (cameras, occupied)
+                })
+                .map_err(|e| format!("{e:#}"));
             let _ = tx.send(result);
         });
     }
@@ -644,7 +919,6 @@ impl App {
 
     fn start(&mut self) {
         self.restore_rig();
-        self.step_until_frame = None;
         let options = StartOptions {
             video_markers: matches!(self.overrides.source, Some(SourceConfig::Video { .. })),
             ..self.options.clone()
@@ -714,15 +988,6 @@ impl App {
     }
 
     fn observe(&mut self, ctx: &egui::Context, state: &State) {
-        if let Some(target_frame) = self.step_until_frame
-            && state.frames >= target_frame
-        {
-            self.step_until_frame = None;
-            if let Some(engine) = &self.engine {
-                let _ = engine.pause(true);
-            }
-            self.status = format!("Paused at frame {}", state.frames);
-        }
         if state.recording.active {
             self.recording_started_at.get_or_insert_with(Instant::now);
         } else {
@@ -733,6 +998,8 @@ impl App {
         {
             self.rig = Some(std::mem::replace(&mut self.config, example.clone()));
             self.last_autosave = self.config.clone();
+        } else if state.example.is_none() && !state.source_fallback && self.rig.is_some() {
+            self.restore_rig();
         }
         let Some(s) = &state.latest else {
             return;
@@ -903,11 +1170,36 @@ impl App {
                             .on_hover_text("Connected to MATREX VR local control mailbox");
                     }
                     if state.recording.active {
-                        let rec_badge = match rec_elapsed {
+                        let base = match rec_elapsed {
                             Some(secs) => format!("REC {:02}:{:02}", secs / 60, secs % 60),
                             None => "Recording".into(),
                         };
-                        ui.colored_label(COLORS[0], rec_badge);
+                        let take_tag = state
+                            .recording
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.trial_id.as_deref().or(m.experiment_id.as_deref()))
+                            .or(state.recording.take_id.as_deref());
+                        let rec_badge = match take_tag.filter(|_| avail_w >= 620.0) {
+                            Some(tag) => format!("{base} · {}", concise_reason(tag, 18)),
+                            None => base,
+                        };
+                        let mut hover = String::from("Recording active");
+                        if let Some(meta) = &state.recording.metadata {
+                            if let Some(exp) = &meta.experiment_id {
+                                hover.push_str(&format!("\nExperiment: {exp}"));
+                            }
+                            if let Some(trial) = &meta.trial_id {
+                                hover.push_str(&format!("\nTrial: {trial}"));
+                            }
+                        }
+                        if let Some(take_id) = &state.recording.take_id {
+                            hover.push_str(&format!("\nTake: {take_id}"));
+                        }
+                        if let Some(dir) = &state.recording.directory {
+                            hover.push_str(&format!("\nFolder: {}", dir.display()));
+                        }
+                        ui.colored_label(COLORS[0], rec_badge).on_hover_text(hover);
                     }
                 };
                 if avail_w >= 760.0 {
@@ -1238,29 +1530,97 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, state: &State) {
-        ui.horizontal(|ui| {
-            ui.heading("Settings");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
-                    .on_hover_text("Redo configuration edit (Cmd/Ctrl+Shift+Z)")
-                    .clicked()
-                {
-                    self.redo();
+        self.settings_panel(ui, state, None);
+    }
+
+    fn settings_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &State,
+        floating: Option<(&mut bool, &mut Vec2, Rect)>,
+    ) {
+        let scroll_bounds = if let Some((close_clicked, drag_delta, inner_rect)) = floating {
+            ui.horizontal(|ui| {
+                let drag_w = (ui.available_width() - 132.0).max(48.0);
+                let drag_resp = ui.interact(
+                    Rect::from_min_size(ui.cursor().min, Vec2::new(drag_w, 20.0)),
+                    ui.id().with("drag_floating_settings"),
+                    egui::Sense::drag(),
+                );
+                if drag_resp.dragged() {
+                    *drag_delta = drag_resp.drag_delta();
                 }
-                if ui
-                    .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
-                    .on_hover_text("Undo configuration edit (Cmd/Ctrl+Z)")
-                    .clicked()
-                {
-                    self.undo();
-                }
+                ui.label(egui::RichText::new("Settings").size(15.0).strong());
+                ui.small(egui::RichText::new("· drag").color(ACCENT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Close")
+                        .on_hover_text("Close Settings (Escape)")
+                        .clicked()
+                    {
+                        *close_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.redo_stack.is_empty(),
+                            egui::Button::new("Redo").small(),
+                        )
+                        .on_hover_text("Redo configuration edit (Cmd/Ctrl+Shift+Z)")
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.undo_stack.is_empty(),
+                            egui::Button::new("Undo").small(),
+                        )
+                        .on_hover_text("Undo configuration edit (Cmd/Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                });
             });
-        });
+            Some(inner_rect)
+        } else {
+            ui.horizontal(|ui| {
+                ui.heading("Settings");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("Redo"))
+                        .on_hover_text("Redo configuration edit (Cmd/Ctrl+Shift+Z)")
+                        .clicked()
+                    {
+                        self.redo();
+                    }
+                    if ui
+                        .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("Undo"))
+                        .on_hover_text("Undo configuration edit (Cmd/Ctrl+Z)")
+                        .clicked()
+                    {
+                        self.undo();
+                    }
+                });
+            });
+            None
+        };
         ui.separator();
         let before = self.config.clone();
         let mut changed = false;
+        if let Some(inner_rect) = scroll_bounds {
+            let top = ui.cursor().top();
+            let clip = Rect::from_min_max(
+                Pos2::new(inner_rect.left(), top),
+                Pos2::new(inner_rect.right(), inner_rect.bottom().max(top + 28.0)),
+            );
+            ui.set_clip_rect(ui.clip_rect().intersect(clip));
+        }
+        let max_scroll_h = scroll_bounds
+            .map(|r| (r.bottom() - ui.cursor().top()).max(28.0))
+            .unwrap_or_else(|| ui.available_height().max(48.0));
         egui::ScrollArea::vertical()
+            .max_height(max_scroll_h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -1301,25 +1661,31 @@ impl App {
                         let old = self.config.sectors()[self.selected].clone();
                         let mut edited = old.clone();
                         let s = &mut edited;
-                        egui::ComboBox::from_label("Detector")
-                            .selected_text(match s.method {
-                                Method::Edge => "Classic strongest edge",
-                                Method::WingBlur => "Robust · ignores legs & antennae",
-                                Method::Centroid => "Centroid",
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut s.method,
-                                    Method::WingBlur,
-                                    "Robust · ignores legs & antennae",
-                                );
-                                ui.selectable_value(
-                                    &mut s.method,
-                                    Method::Edge,
-                                    "Classic strongest edge",
-                                );
-                                ui.selectable_value(&mut s.method, Method::Centroid, "Centroid");
-                            });
+                        ui.horizontal(|ui| {
+                            ui.label("Detector");
+                            let combo_w = (ui.available_width() - 28.0).max(64.0);
+                            egui::ComboBox::from_id_salt("detector_method")
+                                .width(combo_w)
+                                .truncate()
+                                .selected_text(match s.method {
+                                    Method::Edge => "Classic strongest edge",
+                                    Method::WingBlur => "Robust · ignores legs & antennae",
+                                    Method::Centroid => "Centroid",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut s.method,
+                                        Method::WingBlur,
+                                        "Robust · ignores legs & antennae",
+                                    );
+                                    ui.selectable_value(
+                                        &mut s.method,
+                                        Method::Edge,
+                                        "Classic strongest edge",
+                                    );
+                                    ui.selectable_value(&mut s.method, Method::Centroid, "Centroid");
+                                });
+                        });
                         if s.method == Method::WingBlur {
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("Ignore features narrower than");
@@ -1344,29 +1710,35 @@ impl App {
                             });
                         }
                         if s.method != Method::Centroid {
-                            egui::ComboBox::from_label("Primary edge")
-                                .selected_text(match s.primary_edge {
-                                    PrimaryEdge::Strongest => "Strongest",
-                                    PrimaryEdge::TowardHead => "Toward head",
-                                    PrimaryEdge::TowardTail => "Toward tail",
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut s.primary_edge,
-                                        PrimaryEdge::Strongest,
-                                        "Strongest",
-                                    );
-                                    ui.selectable_value(
-                                        &mut s.primary_edge,
-                                        PrimaryEdge::TowardHead,
-                                        "Toward head",
-                                    );
-                                    ui.selectable_value(
-                                        &mut s.primary_edge,
-                                        PrimaryEdge::TowardTail,
-                                        "Toward tail",
-                                    );
-                                });
+                            ui.horizontal(|ui| {
+                                ui.label("Primary edge");
+                                let combo_w = (ui.available_width() - 28.0).max(64.0);
+                                egui::ComboBox::from_id_salt("primary_edge")
+                                    .width(combo_w)
+                                    .truncate()
+                                    .selected_text(match s.primary_edge {
+                                        PrimaryEdge::Strongest => "Strongest",
+                                        PrimaryEdge::TowardHead => "Toward head",
+                                        PrimaryEdge::TowardTail => "Toward tail",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut s.primary_edge,
+                                            PrimaryEdge::Strongest,
+                                            "Strongest",
+                                        );
+                                        ui.selectable_value(
+                                            &mut s.primary_edge,
+                                            PrimaryEdge::TowardHead,
+                                            "Toward head",
+                                        );
+                                        ui.selectable_value(
+                                            &mut s.primary_edge,
+                                            PrimaryEdge::TowardTail,
+                                            "Toward tail",
+                                        );
+                                    });
+                            });
                         }
                         let (w, h, _) = self.config.source.dimensions();
                         let s = &mut edited;
@@ -1460,15 +1832,25 @@ impl App {
                 ui.separator();
                 egui::CollapsingHeader::new("View & appearance").show(ui, |ui| {
                     let mut prefs_changed = false;
-                    egui::ComboBox::from_label("Appearance")
-                        .selected_text(self.view_prefs.theme.label())
-                        .show_ui(ui, |ui| {
-                            for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
-                                prefs_changed |= ui
-                                    .selectable_value(&mut self.view_prefs.theme, mode, mode.label())
-                                    .changed();
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        ui.label("Appearance");
+                        let combo_w = (ui.available_width() - 28.0).max(64.0);
+                        egui::ComboBox::from_id_salt("theme_appearance")
+                            .width(combo_w)
+                            .truncate()
+                            .selected_text(self.view_prefs.theme.label())
+                            .show_ui(ui, |ui| {
+                                for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
+                                    prefs_changed |= ui
+                                        .selectable_value(
+                                            &mut self.view_prefs.theme,
+                                            mode,
+                                            mode.label(),
+                                        )
+                                        .changed();
+                                }
+                            });
+                    });
                     prefs_changed |= ui
                         .checkbox(&mut self.view_prefs.show_overlays, "Show tracking overlays (O)")
                         .changed();
@@ -1570,19 +1952,27 @@ impl App {
                     changed |= ui
                         .text_edit_singleline(&mut self.config.recording.directory)
                         .changed();
-                    egui::ComboBox::from_label("Video format")
-                        .selected_text(self.config.recording.format.label())
-                        .show_ui(ui, |ui| {
-                            for format in [VideoFormat::Mjpeg, VideoFormat::Png, VideoFormat::Raw] {
-                                changed |= ui
-                                    .selectable_value(
-                                        &mut self.config.recording.format,
-                                        format,
-                                        format.label(),
-                                    )
-                                    .changed();
-                            }
-                        });
+                    ui.horizontal(|ui| {
+                        ui.label("Video format");
+                        let combo_w = (ui.available_width() - 28.0).max(64.0);
+                        egui::ComboBox::from_id_salt("video_format")
+                            .width(combo_w)
+                            .truncate()
+                            .selected_text(self.config.recording.format.label())
+                            .show_ui(ui, |ui| {
+                                for format in
+                                    [VideoFormat::Mjpeg, VideoFormat::Png, VideoFormat::Raw]
+                                {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut self.config.recording.format,
+                                            format,
+                                            format.label(),
+                                        )
+                                        .changed();
+                                }
+                            });
+                    });
                     if self.config.recording.format == VideoFormat::Mjpeg {
                         ui.horizontal(|ui| {
                             ui.label("Quality");
@@ -1651,6 +2041,7 @@ impl App {
                     "{} frames · {} local UDP drops",
                     state.frames, state.udp_dropped
                 ));
+                ui.add_space(6.0);
             });
         if changed {
             if !ui.input(|i| i.pointer.any_down()) && self.config != before {
@@ -1660,7 +2051,7 @@ impl App {
         }
     }
 
-    fn camera_view(&mut self, ui: &mut egui::Ui, state: &State) {
+    fn camera_view(&mut self, ui: &mut egui::Ui, state: &State, avoid_overlay: Option<Rect>) {
         let available = ui.available_size();
         if available.x < 1.0 || available.y < 1.0 {
             return;
@@ -1702,6 +2093,7 @@ impl App {
                     .wrap(),
             );
             self.loupe_active = false;
+            self.loupe_rect = None;
             return;
         };
 
@@ -1787,20 +2179,26 @@ impl App {
                     }
                 }
 
-                // Wing hinge L / R labels for instant orientation & color-vision accessibility.
+                // Wing sector L / R badges placed well inside each wing's own sector so they
+                // stay >= 16 pt clear of every interactive handle on any specimen orientation.
                 if i < 2 && scale * s.outer_radius >= 24.0 {
                     let tag = if i == 0 { "L" } else { "R" };
-                    let hpos = map(s.hinge) + Vec2::new(if i == 0 { -13.0 } else { 7.0 }, -13.0);
-                    painter.text(
-                        hpos + Vec2::new(1.0, 1.0),
-                        egui::Align2::LEFT_TOP,
-                        tag,
-                        FontId::monospace(11.0),
-                        HALO,
+                    let hpos = wing_hinge_label_pos(&self.config, i, rect, scale);
+                    let pill = Rect::from_center_size(hpos, Vec2::new(15.0, 15.0));
+                    painter.rect_filled(
+                        pill,
+                        4.0,
+                        Color32::from_rgba_unmultiplied(10, 14, 20, 205),
+                    );
+                    painter.rect_stroke(
+                        pill,
+                        4.0,
+                        Stroke::new(1.0, COLORS[i].gamma_multiply(0.45)),
+                        egui::StrokeKind::Inside,
                     );
                     painter.text(
                         hpos,
-                        egui::Align2::LEFT_TOP,
+                        egui::Align2::CENTER_CENTER,
                         tag,
                         FontId::monospace(11.0),
                         COLORS[i],
@@ -1926,9 +2324,11 @@ impl App {
             self.drag = None;
         }
 
-        if self.view_prefs.show_overlays {
-            self.overlay_readouts(&painter, rect);
-        }
+        let readout_rect = if self.view_prefs.show_overlays {
+            self.overlay_readouts(&painter, rect)
+        } else {
+            None
+        };
 
         // 4x nearest-pixel precision magnifier loupe while dragging Hinge/Head/Tail,
         // holding Shift over the canvas, or when pinned in View preferences.
@@ -1968,12 +2368,22 @@ impl App {
             };
 
         if let Some((target, label)) = loupe_target {
-            self.render_precision_loupe(ui.ctx(), &painter, rect, target, label);
+            self.render_precision_loupe(
+                ui.ctx(),
+                &painter,
+                rect,
+                target,
+                label,
+                avoid_overlay,
+                readout_rect,
+            );
         } else {
             self.loupe_active = false;
+            self.loupe_rect = None;
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_precision_loupe(
         &mut self,
         ctx: &egui::Context,
@@ -1981,10 +2391,13 @@ impl App {
         rect: Rect,
         target: Point,
         label: &str,
+        avoid_overlay: Option<Rect>,
+        avoid_readouts: Option<Rect>,
     ) {
         let side = 160.0_f32.min((rect.width() * 0.45).min(rect.height() * 0.45));
         if side < 64.0 {
             self.loupe_active = false;
+            self.loupe_rect = None;
             return;
         }
         self.loupe_active = true;
@@ -2031,28 +2444,22 @@ impl App {
                 Some(ctx.load_texture("loupe_4x", img, egui::TextureOptions::NEAREST));
         }
 
-        // Place inset in the opposite corner from the pointer/target so it never occludes the work.
+        // Place inset in the cleanest unobstructed corner opposite the target/pointer,
+        // avoiding any open floating Settings card and readout panel.
         let target_screen = Pos2::new(
             rect.min.x + target.x / fw.max(1) as f32 * rect.width(),
             rect.min.y + target.y / fh.max(1) as f32 * rect.height(),
         );
-        let left = if target_screen.x < rect.center().x {
-            rect.right() - side - 10.0
-        } else {
-            rect.left() + 10.0
-        };
-        let top = if target_screen.y < rect.center().y && left > rect.left() + 20.0 {
-            rect.bottom() - side - 26.0
-        } else {
-            rect.top() + 10.0
-        };
-        let box_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(side, side));
+        let box_rect =
+            choose_loupe_box_rect(rect, side, target_screen, avoid_overlay, avoid_readouts);
         let caption_rect = Rect::from_min_size(
             Pos2::new(box_rect.left(), box_rect.bottom()),
             Vec2::new(side, 18.0),
         );
+        let full_rect = box_rect.union(caption_rect).expand(2.0);
+        self.loupe_rect = Some(full_rect);
         painter.rect_filled(
-            box_rect.union(caption_rect).expand(2.0),
+            full_rect,
             5.0,
             Color32::from_rgba_unmultiplied(10, 14, 20, 235),
         );
@@ -2100,10 +2507,8 @@ impl App {
         );
     }
 
-    fn overlay_readouts(&self, painter: &egui::Painter, rect: Rect) {
-        let Some(snapshot) = &self.latest else {
-            return;
-        };
+    fn overlay_readouts(&self, painter: &egui::Painter, rect: Rect) -> Option<Rect> {
+        let snapshot = self.latest.as_ref()?;
         let m = &snapshot.measurement;
         let states = [&m.left, &m.right, &m.head, &m.abdomen];
         let fmt_angle = |rad: Option<f32>, empty: &str| match rad {
@@ -2129,7 +2534,7 @@ impl App {
             ));
         }
         if lines.is_empty() {
-            return;
+            return None;
         }
         let panel_w = if self.view_prefs.show_radians {
             214.0
@@ -2138,7 +2543,7 @@ impl App {
         };
         let height = lines.len() as f32 * 16.0 + 10.0;
         if rect.height() < height + 12.0 || rect.width() < panel_w + 16.0 {
-            return;
+            return None;
         }
         let panel = Rect::from_min_size(
             Pos2::new(rect.left() + 10.0, rect.bottom() - height - 10.0),
@@ -2154,16 +2559,18 @@ impl App {
                 color,
             );
         }
+        Some(panel)
     }
 
     fn source_controls(&mut self, ui: &mut egui::Ui) {
-        if self.overrides.source.is_some() {
+        if self.overrides.source.is_some() || self.overrides.serial.is_some() {
             ui.small(format!(
                 "This run uses a temporary source: {}. Your saved source is unchanged.",
                 self.overrides.note.as_deref().unwrap_or("set at launch")
             ));
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Back to saved source").clicked() {
+                    self.overrides.serial = None;
                     self.use_source(None, None);
                 }
                 if ui
@@ -2173,6 +2580,7 @@ impl App {
                 {
                     self.saved.source = self.config.source.clone();
                     self.overrides.source = None;
+                    self.overrides.serial = None;
                     self.overrides.note = None;
                     self.dirty = true;
                     self.last_autosave.source = SourceConfig::Demo {
@@ -2194,6 +2602,8 @@ impl App {
         };
         let old_kind = kind;
         egui::ComboBox::from_id_salt("source_kind")
+            .width((ui.available_width() - 28.0).max(64.0))
+            .truncate()
             .selected_text(self.config.source.label())
             .show_ui(ui, |ui| {
                 for (i, name) in [
@@ -2212,6 +2622,7 @@ impl App {
             self.config.source = match kind {
                 1 => SourceConfig::Camera {
                     device: "auto".into(),
+                    serial: None,
                     width: w,
                     height: h,
                     fps: 30,
@@ -2241,11 +2652,18 @@ impl App {
             fps = self.config.source.dimensions().2;
         }
         match &mut self.config.source {
-            SourceConfig::Camera { device, .. } => {
+            SourceConfig::Camera { device, serial, .. } => {
                 ui.label(
-                    "Camera: auto, a hardware ID, a number from the list below, a device path or part of its name",
+                    "Camera: auto, a hardware ID, serial:<SERIAL>, a number, a device path or unique name",
                 );
                 self.dirty |= ui.text_edit_singleline(device).changed();
+                let mut serial_buf = serial.clone().unwrap_or_default();
+                ui.label("USB hardware serial (optional, exact match)");
+                if ui.text_edit_singleline(&mut serial_buf).changed() {
+                    let trimmed = serial_buf.trim();
+                    *serial = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                    self.dirty = true;
+                }
             }
             SourceConfig::Video {
                 path,
@@ -2336,18 +2754,42 @@ impl App {
         }
         let mut chosen = None;
         for c in &self.cameras {
+            let occupied_by = self.occupied_cameras.get(&c.position).map(String::as_str);
+            let label = format_camera_picker_entry(c, occupied_by);
+            let text = if c.hardware_id_ambiguous && occupied_by.is_none() {
+                egui::RichText::new(label).color(WARNING).small()
+            } else {
+                egui::RichText::new(label).small()
+            };
+            let hover = if let Some(owner) = occupied_by {
+                format!("Camera is currently open in sibling Rekkefly window {owner}")
+            } else if c.hardware_id_ambiguous {
+                format!(
+                    "Duplicate factory serial detected; binds to physical USB port {} (then Restart acquisition)",
+                    c.preferred_selector()
+                )
+            } else {
+                format!(
+                    "Bind to {} (then Restart acquisition)",
+                    c.preferred_selector()
+                )
+            };
             if ui
-                .small_button(c.to_string())
-                .on_hover_text("Use this camera (then Restart acquisition)")
+                .add_enabled(occupied_by.is_none(), egui::Button::new(text))
+                .on_hover_text(&hover)
+                .on_disabled_hover_text(&hover)
                 .clicked()
             {
                 chosen = Some(c.preferred_selector());
             }
         }
-        if let Some(selector) = chosen
-            && let SourceConfig::Camera { device, .. } = &mut self.config.source
-        {
-            *device = selector;
+        if let Some(selector) = chosen {
+            if let SourceConfig::Camera { device, serial, .. } = &mut self.config.source {
+                *device = selector;
+                *serial = None;
+            } else {
+                self.config.source = camera_source_with_serial(&self.config, &selector, None);
+            }
             self.dirty = true;
         }
         ui.small(
@@ -2394,10 +2836,32 @@ impl App {
         }
     }
 
-    /// Start another window for the next free rig config.
+    /// Start another window for the next free rig config, diagonally cascaded on screen.
     fn new_window(&mut self) {
+        let os = std::env::consts::OS;
+        let (monitor_size, inner_size) = self
+            .ui_state
+            .as_ref()
+            .and_then(|s| s.lock().ok())
+            .map(|guard| {
+                let surf = guard.surface();
+                let mon = surf.monitor_size.unwrap_or([1920.0, 1080.0]);
+                let inner = surf
+                    .inner_rect
+                    .map(|r| [r[2], r[3]])
+                    .unwrap_or([1000.0, 820.0]);
+                (mon, inner)
+            })
+            .unwrap_or(([1920.0, 1080.0], [1000.0, 820.0]));
+        let index = control::discover_instances().len().max(1) + self.spawned_windows;
+        self.spawned_windows = self.spawned_windows.saturating_add(1);
+        let work = default_work_area(monitor_size, os);
+        let dec = default_decorations(os);
+        let [x, y] = cascade_offset(index, work, inner_size, dec);
+        let pos_arg = format!("{},{}", x.round() as i64, y.round() as i64);
         match std::env::current_exe().and_then(|exe| {
             std::process::Command::new(exe)
+                .args(["--window-position", &pos_arg])
                 .stdin(std::process::Stdio::null())
                 .spawn()
         }) {
@@ -2453,7 +2917,19 @@ impl App {
             })
             .inner;
         if retry {
-            self.request_restart();
+            if let Some(engine) = &self.engine
+                && !engine.is_finished()
+            {
+                match engine.retry_camera() {
+                    Ok(()) => {
+                        self.restore_rig();
+                        self.status = "Connected to camera".into();
+                    }
+                    Err(err) => self.status = format!("Camera retry failed: {err:#}"),
+                }
+            } else {
+                self.request_restart();
+            }
         }
         if restore {
             self.use_source(None, None);
@@ -2704,6 +3180,190 @@ fn handle_short_name(handle: Handle) -> &'static str {
     }
 }
 
+fn wing_hinge_label_pos(config: &Config, wing: usize, rect: Rect, scale: f32) -> Pos2 {
+    let map = |p: Point| Pos2::new(rect.min.x + p.x * scale, rect.min.y + p.y * scale);
+    let s = config.sectors()[wing];
+    let hinge_pos = map(s.hinge);
+    let head_pos = map(config.head);
+    let tail_pos = map(config.tail);
+    let head_to_tail = tail_pos - head_pos;
+    let tail_dir = if head_to_tail.length_sq() > 1e-3 {
+        head_to_tail.normalized()
+    } else {
+        Vec2::new(0.0, 1.0)
+    };
+
+    let all_handles: Vec<Pos2> = handles(config)
+        .into_iter()
+        .map(|(_, p, _)| map(p))
+        .collect();
+    let other_hinge = map(config.sectors()[1 - wing.min(1)].hinge);
+
+    let margin = 12.0;
+    let clamp_rect = |p: Pos2| {
+        Pos2::new(
+            p.x.clamp(
+                rect.min.x + margin,
+                (rect.max.x - margin).max(rect.min.x + margin),
+            ),
+            p.y.clamp(
+                rect.min.y + margin,
+                (rect.max.y - margin).max(rect.min.y + margin),
+            ),
+        )
+    };
+
+    let safe_scale = scale.max(1e-3);
+    let outer_screen = (s.outer_radius * safe_scale).max(24.0);
+    let inner_screen = (s.inner_radius * safe_scale).max(0.0);
+    let band_screen = inner_screen + (outer_screen - inner_screen) * 0.35;
+    let radii_screen = [
+        34.0_f32.min(outer_screen * 0.68).max(22.0),
+        band_screen.clamp(24.0, (outer_screen - 14.0).max(24.0)),
+        44.0_f32.min(outer_screen * 0.76).max(24.0),
+        26.0_f32.min(outer_screen * 0.58).max(20.0),
+        (outer_screen * 0.52).max(22.0),
+    ];
+    // Symmetric pairs around the 0.50 sector bisector preserve exact mirror symmetry
+    // across the head-tail axis while staying clear of 0.0, 0.5, and 1.0 handle rays.
+    let fracs = [0.24_f32, 0.76, 0.16, 0.84, 0.32, 0.68, 0.50];
+
+    let mut best_pos = clamp_rect(hinge_pos + Vec2::new(if wing == 0 { -24.0 } else { 24.0 }, 0.0));
+    let mut best_score = f32::NEG_INFINITY;
+    let mut best_min_dist = 0.0_f32;
+
+    let score_candidate = |cand: Pos2, r_scr: f32| -> (f32, f32) {
+        let min_handle_dist = all_handles
+            .iter()
+            .map(|hp| cand.distance(*hp))
+            .fold(f32::INFINITY, f32::min);
+        let other_dist = cand.distance(other_hinge);
+        let clearance = min_handle_dist.min(other_dist * 0.75);
+        let delta = cand - hinge_pos;
+        let dir = if delta.length_sq() > 1e-3 {
+            delta.normalized()
+        } else {
+            Vec2::ZERO
+        };
+        let clear_score = clearance.min(26.0) * 10.0 + clearance * 0.5;
+        let tail_bias = dir.dot(tail_dir) * 4.0;
+        let proximity_bias = -r_scr * 0.08;
+        let hard_penalty = if min_handle_dist < 18.0 {
+            (18.0 - min_handle_dist) * 200.0
+        } else {
+            0.0
+        };
+        (
+            clear_score + tail_bias + proximity_bias - hard_penalty,
+            min_handle_dist,
+        )
+    };
+
+    for &r_scr in &radii_screen {
+        let r_img = r_scr / safe_scale;
+        for &frac in &fracs {
+            let angle = (s.start_deg + s.span_deg * frac).to_radians();
+            let cand = clamp_rect(map(s.hinge.at(r_img, angle)));
+            let (score, min_dist) = score_candidate(cand, r_scr);
+            if score > best_score {
+                best_score = score;
+                best_pos = cand;
+                best_min_dist = min_dist;
+            }
+        }
+    }
+
+    // Fallback for ultra-narrow sectors (`span_deg` < 15°) where polar rays crowd handles.
+    if best_min_dist < 18.0 {
+        let perp = Vec2::new(-tail_dir.y, tail_dir.x);
+        for sign in [-1.0_f32, 1.0] {
+            for dist in [24.0_f32, 34.0, 44.0] {
+                let cand = clamp_rect(hinge_pos + perp * (sign * dist));
+                let (score, _) = score_candidate(cand, dist);
+                if score > best_score {
+                    best_score = score;
+                    best_pos = cand;
+                }
+            }
+        }
+    }
+
+    best_pos
+}
+
+fn rect_area(r: Rect) -> f32 {
+    if r.is_positive() {
+        r.width() * r.height()
+    } else {
+        0.0
+    }
+}
+
+fn choose_loupe_box_rect(
+    rect: Rect,
+    side: f32,
+    target_screen: Pos2,
+    avoid_overlay: Option<Rect>,
+    avoid_readouts: Option<Rect>,
+) -> Rect {
+    let left_x = rect.left() + 10.0;
+    let right_x = (rect.right() - side - 10.0).max(left_x);
+    let top_y = rect.top() + 10.0;
+    let bottom_y = (rect.bottom() - side - 26.0).max(top_y);
+    let candidates = [
+        Pos2::new(right_x, top_y),
+        Pos2::new(right_x, bottom_y),
+        Pos2::new(left_x, top_y),
+        Pos2::new(left_x, bottom_y),
+    ];
+    let best = candidates
+        .into_iter()
+        .min_by(|&a, &b| {
+            let eval = |pos: Pos2| {
+                let full = Rect::from_min_size(pos, Vec2::new(side, side + 18.0)).expand(2.0);
+                let overlay_pen = avoid_overlay
+                    .map(|av| rect_area(full.intersect(av)) * 10.0)
+                    .unwrap_or(0.0);
+                let readout_pen = avoid_readouts
+                    .map(|av| rect_area(full.intersect(av)) * 2.0)
+                    .unwrap_or(0.0);
+                let target_pen = if full.expand(10.0).contains(target_screen) {
+                    1_000_000.0
+                } else {
+                    0.0
+                };
+                let penalty = overlay_pen + readout_pen + target_pen;
+                let dist_sq = (full.center() - target_screen).length_sq();
+                (penalty, -dist_sq)
+            };
+            let (pa, da) = eval(a);
+            let (pb, db) = eval(b);
+            pa.total_cmp(&pb).then_with(|| da.total_cmp(&db))
+        })
+        .unwrap_or(Pos2::new(left_x, top_y));
+    Rect::from_min_size(best, Vec2::new(side, side))
+}
+
+fn compute_floating_settings_rect(canvas_bounds: Rect, offset: Vec2) -> Rect {
+    let bounds = if canvas_bounds.width() > 240.0 && canvas_bounds.height() >= 180.0 {
+        canvas_bounds.shrink(4.0)
+    } else {
+        canvas_bounds
+    };
+    let win_w = (bounds.width() * 0.62)
+        .clamp(220.0, 324.0)
+        .min(bounds.width());
+    let win_h = bounds.height().max(96.0);
+    let base = Pos2::new((bounds.right() - win_w).max(bounds.left()), bounds.top());
+    let min_x =
+        (base.x + offset.x).clamp(bounds.left(), (bounds.right() - win_w).max(bounds.left()));
+    let min_y = (base.y + offset.y).clamp(bounds.top(), (bounds.bottom() - 80.0).max(bounds.top()));
+    Rect::from_min_size(
+        Pos2::new(min_x, min_y),
+        Vec2::new(win_w, (bounds.bottom() - min_y).min(win_h).max(80.0)),
+    )
+}
+
 fn concise_reason(text: &str, max_chars: usize) -> String {
     let first_line = text.lines().next().unwrap_or("").trim();
     if first_line.chars().count() <= max_chars {
@@ -2748,6 +3408,7 @@ impl eframe::App for App {
             style_workspace(ctx, self.view_prefs.theme);
             self.applied_theme = Some(self.view_prefs.theme);
         }
+        self.placement.sync(ctx, std::env::consts::OS);
 
         if let Some(mut mailbox) = self.control.take() {
             if let Err(error) = mailbox.poll(|command, args| self.control_command(command, args)) {
@@ -2794,7 +3455,10 @@ impl eframe::App for App {
             && let Ok(result) = query.try_recv()
         {
             match result {
-                Ok(cameras) => self.cameras = cameras,
+                Ok((cameras, occupied)) => {
+                    self.cameras = cameras;
+                    self.occupied_cameras = occupied;
+                }
                 Err(e) => self.status = e,
             }
             self.camera_query = None;
@@ -2828,7 +3492,9 @@ impl App {
         let surf_fill = self.panel_fill(ui);
         ui.painter().rect_filled(screen_rect, 0.0, ws_fill);
 
-        self.toolbar(ui, state);
+        if screen_rect.height() >= 115.0 {
+            self.toolbar(ui, state);
+        }
         self.banner(ui, state);
         if screen_rect.height() >= 175.0 {
             self.status_bar(ui, state);
@@ -2873,37 +3539,35 @@ impl App {
             )
             .show(ui, |ui| {
                 let canvas_bounds = ui.max_rect();
-                self.camera_view(ui, state);
+                let floating_rect = floating_settings.then(|| {
+                    compute_floating_settings_rect(canvas_bounds, self.floating_settings_offset)
+                });
+                self.camera_view(ui, state, floating_rect);
 
                 // Below 860 px width, render Settings in a compact draggable floating card
                 // over the edge of the canvas so the live insect and markers remain visible!
-                if floating_settings {
-                    let win_w = (canvas_bounds.width() * 0.62)
-                        .clamp(220.0, 324.0)
-                        .min(canvas_bounds.width());
-                    let win_h = canvas_bounds.height().max(96.0);
-                    let base = Pos2::new(
-                        (canvas_bounds.right() - win_w).max(canvas_bounds.left()),
-                        canvas_bounds.top(),
-                    );
-                    let min_x = (base.x + self.floating_settings_offset.x).clamp(
-                        canvas_bounds.left(),
-                        (canvas_bounds.right() - win_w).max(canvas_bounds.left()),
-                    );
-                    let min_y = (base.y + self.floating_settings_offset.y).clamp(
-                        canvas_bounds.top(),
-                        (canvas_bounds.bottom() - 80.0).max(canvas_bounds.top()),
-                    );
-                    let overlay_rect = Rect::from_min_size(
-                        Pos2::new(min_x, min_y),
-                        Vec2::new(win_w, (canvas_bounds.bottom() - min_y).min(win_h).max(80.0)),
-                    );
+                if let Some(overlay_rect) = floating_rect {
                     let layer_id = egui::LayerId::new(
                         egui::Order::Foreground,
                         egui::Id::new("floating_settings_layer"),
                     );
                     let mut close_clicked = false;
                     let mut drag_delta = Vec2::ZERO;
+                    let pad_x = 12.0_f32;
+                    let pad_top = 10.0_f32;
+                    let pad_bottom = if overlay_rect.height() >= 140.0 {
+                        14.0_f32
+                    } else {
+                        8.0_f32
+                    };
+                    let inner_rect = Rect::from_min_max(
+                        Pos2::new(overlay_rect.left() + pad_x, overlay_rect.top() + pad_top),
+                        Pos2::new(
+                            (overlay_rect.right() - pad_x).max(overlay_rect.left() + pad_x + 96.0),
+                            (overlay_rect.bottom() - pad_bottom)
+                                .max(overlay_rect.top() + pad_top + 48.0),
+                        ),
+                    );
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .layer_id(layer_id)
@@ -2914,43 +3578,26 @@ impl App {
                                 .fill(surf_fill)
                                 .stroke(Stroke::new(1.0, BORDER))
                                 .corner_radius(8)
-                                .inner_margin(egui::Margin::same(10))
+                                .inner_margin(egui::Margin {
+                                    left: pad_x as i8,
+                                    right: pad_x as i8,
+                                    top: pad_top as i8,
+                                    bottom: pad_bottom as i8,
+                                })
                                 .show(ui, |ui| {
-                                    ui.set_width((overlay_rect.width() - 22.0).max(120.0));
-                                    ui.set_max_height((overlay_rect.height() - 22.0).max(60.0));
-                                    let header = ui.horizontal(|ui| {
-                                        let drag_resp = ui.interact(
-                                            Rect::from_min_size(
-                                                ui.cursor().min,
-                                                Vec2::new(
-                                                    (ui.available_width() - 56.0).max(40.0),
-                                                    18.0,
-                                                ),
-                                            ),
-                                            ui.id().with("drag_floating_settings"),
-                                            egui::Sense::drag(),
-                                        );
-                                        if drag_resp.dragged() {
-                                            drag_delta = drag_resp.drag_delta();
-                                        }
-                                        ui.small(
-                                            egui::RichText::new("Inspector · drag").color(ACCENT),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .small_button("Close")
-                                                    .on_hover_text("Close Settings (Escape)")
-                                                    .clicked()
-                                                {
-                                                    close_clicked = true;
-                                                }
-                                            },
-                                        );
-                                    });
-                                    let _ = header;
-                                    self.settings(ui, state);
+                                    ui.set_clip_rect(inner_rect);
+                                    ui.set_width(inner_rect.width());
+                                    ui.set_max_height(inner_rect.height());
+                                    self.settings_panel(
+                                        ui,
+                                        state,
+                                        Some((&mut close_clicked, &mut drag_delta, inner_rect)),
+                                    );
+                                    let rem =
+                                        (inner_rect.bottom() - ui.min_rect().bottom()).max(0.0);
+                                    if rem > 0.0 {
+                                        ui.add_space(rem);
+                                    }
                                 });
                         },
                     );
@@ -3049,8 +3696,15 @@ impl App {
                             .and_then(|d| d.file_name())
                             .map(|n| format!("{} · ", n.to_string_lossy()))
                             .unwrap_or_default();
+                        let trial = state
+                            .recording
+                            .metadata
+                            .as_ref()
+                            .and_then(|m| m.trial_id.as_deref().or(m.experiment_id.as_deref()))
+                            .map(|t| format!("{} · ", concise_reason(t, 16)))
+                            .unwrap_or_default();
                         ui.small(format!(
-                            "{dur}{folder}{} frames · {:.1} MB",
+                            "{dur}{trial}{folder}{} frames · {:.1} MB",
                             state.recording.written,
                             state.recording.bytes as f64 / 1e6
                         ));
@@ -3072,26 +3726,45 @@ impl App {
                             .color(muted),
                         );
                     }
-                    let output = if let Some(error) = &state.output_error {
+                    let output = if state.source_fallback {
+                        ui.colored_label(WARNING, "Outputs paused (sample)")
+                            .on_hover_text(
+                                "ZMQ, UDP, and JSONL outputs are disabled while sample fallback plays so fake wingbeats are never sent to MATREX VR",
+                            );
+                        None
+                    } else if let Some(error) = &state.output_error {
                         let short = concise_reason(error, 38);
                         ui.colored_label(COLORS[0], format!("Outputs off ({short})"))
                             .on_hover_text(error);
                         None
                     } else if self.config.output.zmq_enabled {
-                        Some(format!("ZMQ {}", self.config.output.zmq_bind))
+                        Some(format_zmq_status(
+                            &self.config.output.zmq_bind,
+                            state.zmq_subscribers,
+                        ))
                     } else if self.config.output.enabled {
                         Some(format!("UDP {}", self.config.output.target))
                     } else {
                         Some("Outputs off".into())
                     };
                     if let Some(output) = output {
+                        let cam_info = state
+                            .camera_serial
+                            .as_deref()
+                            .map(|s| format!("\nCamera serial {s}"))
+                            .unwrap_or_default();
                         ui.add(
                             egui::Label::new(egui::RichText::new(&output).size(12.0).color(muted))
                                 .truncate(),
                         )
                         .on_hover_text(format!(
-                            "{output}\nUDP sender {} · {} UDP drops · {} ZMQ queue drops",
-                            self.config.output.bind, state.udp_dropped, state.zmq_dropped
+                            "{output}\nZMQ bind {} · {} subscriber(s)\nUDP sender {} · {} UDP drops · {} ZMQ queue drops · {} camera frames skipped{cam_info}",
+                            self.config.output.zmq_bind,
+                            state.zmq_subscribers,
+                            self.config.output.bind,
+                            state.udp_dropped,
+                            state.zmq_dropped,
+                            state.frames_skipped,
                         ));
                     }
                 });
@@ -3244,7 +3917,6 @@ impl App {
                     .engine
                     .as_ref()
                     .ok_or_else(|| "Acquisition is not running".to_owned())?;
-                self.step_until_frame = None;
                 engine.pause(true).map_err(|e| format!("{e:#}"))?;
                 Ok(self.live_status_json())
             }
@@ -3253,19 +3925,35 @@ impl App {
                     .engine
                     .as_ref()
                     .ok_or_else(|| "Acquisition is not running".to_owned())?;
-                self.step_until_frame = None;
                 engine.pause(false).map_err(|e| format!("{e:#}"))?;
                 Ok(self.live_status_json())
             }
             "step" => {
-                if self.engine.is_none() {
-                    return Err("Acquisition is not running".into());
+                let count = match map.get("frames").filter(|v| !v.is_null()) {
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| "step frames must be an integer >= 1".to_owned())?,
+                    None => 1,
+                };
+                let engine = self
+                    .engine
+                    .as_ref()
+                    .ok_or_else(|| "Acquisition is not running".to_owned())?;
+                if !engine.state().paused {
+                    engine.pause(true).map_err(|e| format!("{e:#}"))?;
                 }
-                self.step_frame();
+                engine.step_frames(count).map_err(|e| format!("{e:#}"))?;
                 Ok(self.live_status_json())
             }
             "retry_camera" => {
-                self.request_restart();
+                if let Some(engine) = &self.engine
+                    && !engine.is_finished()
+                {
+                    engine.retry_camera().map_err(|e| format!("{e:#}"))?;
+                    self.restore_rig();
+                } else {
+                    self.request_restart();
+                }
                 Ok(self.live_status_json())
             }
             "record_start" => {
@@ -3273,12 +3961,15 @@ impl App {
                     .engine
                     .as_ref()
                     .ok_or_else(|| "Acquisition is not running".to_owned())?;
+                let options = parse_live_recording_options(args)?;
                 if let Some(dir) = map.get("directory").and_then(Value::as_str) {
                     engine
-                        .record_to(PathBuf::from(dir))
+                        .record_to_with_options(PathBuf::from(dir), options)
                         .map_err(|e| format!("{e:#}"))?;
                 } else {
-                    engine.record(true).map_err(|e| format!("{e:#}"))?;
+                    engine
+                        .record_with_options(true, options)
+                        .map_err(|e| format!("{e:#}"))?;
                 }
                 Ok(self.live_status_json())
             }
@@ -3339,9 +4030,15 @@ impl App {
         json!({
             "rig": self.config.instance,
             "pid": std::process::id(),
+            "session_id": state.session_id,
             "mode": "gui",
             "config": self.path,
             "source": state.source,
+            "source_kind": state.source_kind,
+            "source_fallback": state.source_fallback,
+            "camera_serial": state.camera_serial,
+            "camera_hardware_id": state.camera_hardware_id,
+            "camera_port_id": state.camera_port_id,
             "fallback": state.fallback,
             "running": running,
             "paused": state.paused,
@@ -3350,6 +4047,7 @@ impl App {
             "command_error": state.command_error,
             "camera_reconnect_error": state.camera_reconnect_error,
             "frames": state.frames,
+            "frames_skipped": state.frames_skipped,
             "seconds": (self.started.elapsed().as_secs_f64() * 10.0).round() / 10.0,
             "fps": m.map(|m| (m.capture_fps * 10.0).round() / 10.0),
             "processing_us": m.map(|m| m.processing_us.round()),
@@ -3372,14 +4070,19 @@ impl App {
                 "frames_written": state.recording.written,
                 "megabytes": (state.recording.bytes as f64 / 1e4).round() / 100.0,
                 "directory": state.recording.directory,
+                "metadata": state.recording.metadata,
+                "capture_pause_count": state.recording.capture_pause_count,
+                "camera_disconnect_count": state.recording.camera_disconnect_count,
                 "error": state.recording.error,
             },
             "recording_finalizations": state.recording_finalizations,
             "outputs": {
-                "zmq": self.config.output.zmq_enabled.then_some(&self.config.output.zmq_bind),
-                "udp_target": self.config.output.enabled.then_some(&self.config.output.target),
+                "zmq": (!state.source_fallback && self.config.output.zmq_enabled).then_some(&self.config.output.zmq_bind),
+                "zmq_subscribers": state.zmq_subscribers,
+                "udp_target": (!state.source_fallback && self.config.output.enabled).then_some(&self.config.output.target),
                 "udp_dropped": state.udp_dropped,
                 "zmq_dropped": state.zmq_dropped,
+                "disabled_for_fallback": state.source_fallback,
                 "output_error": state.output_error,
             },
             "view": {
@@ -3472,46 +4175,80 @@ impl App {
                 .get("columns")
                 .and_then(Value::as_u64)
                 .unwrap_or(2)
-                .clamp(1, 8) as usize;
+                .clamp(1, crate::tiling::MAX_GRID_DIMENSION as u64) as usize;
             let rows = grid
                 .get("rows")
                 .and_then(Value::as_u64)
                 .unwrap_or(2)
-                .clamp(1, 8) as usize;
+                .clamp(1, crate::tiling::MAX_GRID_DIMENSION as u64) as usize;
             let slot = grid.get("slot").and_then(Value::as_u64).unwrap_or(0) as usize;
             if slot >= cols * rows {
                 return Err(format!(
                     "grid.slot {slot} exceeds {cols}x{rows} grid capacity"
                 ));
             }
-            let monitor = ctx
-                .input(|i| i.viewport().monitor_size)
-                .unwrap_or(Vec2::new(1920.0, 1080.0));
-            let top_inset = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
-            let usable = Rect::from_min_size(
-                Pos2::new(0.0, top_inset),
-                Vec2::new(monitor.x, (monitor.y - top_inset - 40.0).max(280.0)),
-            );
-            let gap = 6.0;
-            let cell_w =
-                ((usable.width() - gap * (cols.saturating_sub(1)) as f32) / cols as f32).max(160.0);
-            let cell_h = ((usable.height() - gap * (rows.saturating_sub(1)) as f32) / rows as f32)
-                .max(140.0);
-            let col = slot % cols;
-            let row = slot / cols;
-            let pos = Pos2::new(
-                usable.left() + col as f32 * (cell_w + gap),
-                usable.top() + row as f32 * (cell_h + gap),
-            );
-            let inner = Vec2::new(cell_w, (cell_h - 28.0).max(140.0));
+            let total = grid
+                .get("total")
+                .and_then(Value::as_u64)
+                .map(|t| t as usize)
+                .unwrap_or(cols * rows)
+                .max(slot + 1);
+            let gap = grid
+                .get("gap")
+                .and_then(Value::as_f64)
+                .map(|g| g as f32)
+                .unwrap_or(DEFAULT_GAP);
+            let monitor_index = grid
+                .get("monitor")
+                .or_else(|| args.get("monitor"))
+                .and_then(Value::as_u64)
+                .map(|m| m as usize);
+            let os = std::env::consts::OS;
+            let (monitor, outer_rect, inner_rect) = ctx.input(|i| {
+                let vp = i.viewport();
+                (
+                    vp.monitor_size.unwrap_or(Vec2::new(1920.0, 1080.0)),
+                    vp.outer_rect,
+                    vp.inner_rect,
+                )
+            });
+            let decorations = match (outer_rect, inner_rect) {
+                (Some(outer), Some(inner)) => [
+                    (outer.width() - inner.width()).clamp(0.0, 64.0),
+                    (outer.height() - inner.height()).clamp(0.0, 96.0),
+                ],
+                _ => default_decorations(os),
+            };
+            let origin = [monitor_index.unwrap_or(0) as f32 * monitor.x, 0.0];
+            let work_area = default_work_area_at(origin, [monitor.x, monitor.y], os);
+            let spec = GridSpec::Fixed {
+                columns: cols,
+                rows,
+            };
+            let grid_slot = GridSlot::new(slot, total)?;
+            let tile = plan_slot(work_area, spec, grid_slot, decorations, gap)
+                .ok_or_else(|| format!("Display {monitor:?} cannot fit {cols}x{rows} grid"))?;
+            self.placement.grid = Some((spec, grid_slot, gap));
+            self.placement.monitor = monitor_index;
+            self.placement.applied_monitor_size = Some([monitor.x, monitor.y]);
+            self.placement.requested_outer = Some(tile.outer_pos);
+            self.placement.clamp_checked = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(inner));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                tile.outer_pos[0],
+                tile.outer_pos[1],
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
+                tile.inner_size[0],
+                tile.inner_size[1],
+            )));
         }
         if let Some(pos) = args.get("position").and_then(Value::as_array)
             && pos.len() == 2
             && let (Some(x), Some(y)) = (pos[0].as_f64(), pos[1].as_f64())
         {
+            self.placement.grid = None;
+            self.placement.explicit_pos = Some([x as f32, y as f32]);
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
                 x as f32, y as f32,
             )));
@@ -3520,8 +4257,9 @@ impl App {
             && size.len() == 2
             && let (Some(w), Some(h)) = (size[0].as_f64(), size[1].as_f64())
         {
-            let w = (w as f32).clamp(160.0, 8192.0);
-            let h = (h as f32).clamp(140.0, 8192.0);
+            let w = (w as f32).clamp(MIN_TILE_INNER, MAX_WINDOW_DIMENSION);
+            let h = (h as f32).clamp(MIN_TILE_INNER, MAX_WINDOW_DIMENSION);
+            self.placement.explicit_size = Some([w, h]);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(w, h)));
         }
         if let Some(maximized) = args.get("maximized").and_then(Value::as_bool) {
@@ -3769,6 +4507,7 @@ mod tests {
             last_handle: None,
             hovered_handle: None,
             loupe_active: false,
+            loupe_rect: None,
             last_wing: 0,
             show_difference: false,
             show_settings: false,
@@ -3778,7 +4517,8 @@ mod tests {
             applied_theme: Some(ThemeMode::Dark),
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
-            step_until_frame: None,
+            placement: WindowPlacement::default(),
+            spawned_windows: 0,
             recording_started_at: None,
             confirm_close: false,
             allow_close: false,
@@ -3786,6 +4526,7 @@ mod tests {
             status: String::new(),
             restart_pending: false,
             cameras: Vec::new(),
+            occupied_cameras: HashMap::new(),
             cameras_auto_queried: false,
             camera_query: None,
             screenshot: None,
@@ -3951,7 +4692,7 @@ mod tests {
             let draw = |ui: &mut egui::Ui, app: &mut App| {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ui, |ui| app.camera_view(ui, &state));
+                    .show(ui, |ui| app.camera_view(ui, &state, None));
             };
             ctx.run_ui(raw(vec![]), |ui| draw(ui, &mut app))
                 .textures_delta
@@ -4133,5 +4874,290 @@ mod tests {
             .clear();
         }
         assert_eq!(app.selected, 1, "AgentUi key '2' must select Right wing");
+    }
+
+    #[test]
+    fn window_placement_refines_tile_on_monitor_report_and_os_clamp() {
+        let overrides = Overrides {
+            grid_spec: Some(GridSpec::Fixed {
+                columns: 2,
+                rows: 2,
+            }),
+            grid_slot: Some(GridSlot { slot: 0, total: 4 }),
+            grid_gap: Some(6.0),
+            ..Default::default()
+        };
+        let mut placement = WindowPlacement::from_overrides(&overrides);
+        let ctx = egui::Context::default();
+
+        // Frame 1: real monitor 1440x900 arrives -> places slot 0 inside macOS work area (y = 38.0).
+        let mut raw1 = egui::RawInput::default();
+        raw1.viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .monitor_size = Some(Vec2::new(1440.0, 900.0));
+        let mut out1 = ctx.run_ui(raw1, |ui| placement.sync(ui.ctx(), "macos"));
+        out1.textures_delta.clear();
+        let cmds1 = &out1.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            cmds1.iter().any(
+                |c| matches!(c, egui::ViewportCommand::OuterPosition(p) if (p.y - 38.0).abs() < 0.5)
+            ),
+            "expected Frame 1 OuterPosition at y=38, got {cmds1:?}"
+        );
+
+        // Frame 2: OS clamped top edge down to y=44 (e.g. taller notch menu bar) -> refines tile!
+        let mut raw2 = egui::RawInput::default();
+        let vp2 = raw2.viewports.entry(egui::ViewportId::ROOT).or_default();
+        vp2.monitor_size = Some(Vec2::new(1440.0, 900.0));
+        vp2.outer_rect = Some(Rect::from_min_size(
+            Pos2::new(4.0, 44.0),
+            Vec2::new(713.0, 400.0),
+        ));
+        let mut out2 = ctx.run_ui(raw2, |ui| placement.sync(ui.ctx(), "macos"));
+        out2.textures_delta.clear();
+        let cmds2 = &out2.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(
+            cmds2.iter().any(
+                |c| matches!(c, egui::ViewportCommand::OuterPosition(p) if (p.y - 44.0).abs() < 0.5)
+            ),
+            "expected Frame 2 clamp refinement to y=44, got {cmds2:?}"
+        );
+        assert!(placement.clamp_checked);
+    }
+
+    #[test]
+    fn status_bar_and_camera_picker_format_subscribers_fallback_serials_and_occupancy() {
+        assert_eq!(format_zmq_status("tcp://*:9871", 2), "ZMQ :9871 (2 sub)");
+        let cam_unique = crate::camera::CameraEntry {
+            position: 0,
+            name: "OV9281".into(),
+            id: "/dev/video0".into(),
+            serial: Some("M01".into()),
+            hardware_id: Some("usb:0c45:6366:M01:video:0".into()),
+            port_id: Some("usb-port:1-2:video:0".into()),
+            hardware_id_ambiguous: false,
+            backend_index: 0,
+        };
+        assert_eq!(
+            format_camera_picker_entry(&cam_unique, None),
+            "M01 · /dev/video0 · OV9281"
+        );
+        assert_eq!(
+            format_camera_picker_entry(&cam_unique, Some("VR2")),
+            "M01 · /dev/video0 · OV9281 (in use by VR2)"
+        );
+
+        let mut cam_dup = cam_unique.clone();
+        cam_dup.serial = Some("UC762".into());
+        cam_dup.hardware_id_ambiguous = true;
+        assert!(
+            format_camera_picker_entry(&cam_dup, None).contains("[ambiguous serial"),
+            "{}",
+            format_camera_picker_entry(&cam_dup, None)
+        );
+
+        let ctx = egui::Context::default();
+        style_workspace(&ctx, ThemeMode::Dark);
+        let mut cfg = Config::demo();
+        cfg.output.zmq_enabled = true;
+        cfg.output.zmq_bind = "tcp://*:9871".into();
+        let mut app = quiet_app(cfg);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+
+        // Live ZMQ subscriber count appears in status bar.
+        let live_state = State {
+            zmq_subscribers: 3,
+            ..State::default()
+        };
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.workspace(ui, &live_state),
+        );
+        out.textures_delta.clear();
+        assert!(
+            out.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == "ZMQ :9871 (3 sub)",
+                _ => false,
+            }),
+            "status bar must render 'ZMQ :9871 (3 sub)'"
+        );
+
+        // Sample fallback shows 'Outputs paused (sample)' instead of ZMQ port.
+        let fallback_state = State {
+            fallback: Some("no camera".into()),
+            source_fallback: true,
+            ..State::default()
+        };
+        let mut out_fb = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.workspace(ui, &fallback_state),
+        );
+        out_fb.textures_delta.clear();
+        assert!(
+            out_fb.shapes.iter().any(|s| match &s.shape {
+                egui::Shape::Text(t) => t.galley.text() == "Outputs paused (sample)",
+                _ => false,
+            }),
+            "status bar must indicate outputs are paused during sample fallback"
+        );
+    }
+
+    #[test]
+    fn hinge_labels_separate_for_inverted_specimens_and_loupe_avoids_floating_settings() {
+        let moth_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("configs/bogong-moth.toml");
+        let moth_cfg = Config::load(&moth_path).unwrap();
+        let default_cfg = Config::default();
+
+        // Check handle clearance (>= 16 pt from EVERY handle in `handles(cfg)`) across
+        // full-size (640x480), wide (820x500), and compact multi-rig grid tile (380x300) scales!
+        for (name, cfg) in [("default", &default_cfg), ("bogong-moth", &moth_cfg)] {
+            for &scale in &[1.0_f32, 0.85, 0.46] {
+                let canvas =
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0 * scale, 480.0 * scale));
+                let l_pos = wing_hinge_label_pos(cfg, 0, canvas, scale);
+                let r_pos = wing_hinge_label_pos(cfg, 1, canvas, scale);
+                assert!(
+                    l_pos.distance(r_pos) >= 36.0,
+                    "{name}@{scale}: L ({l_pos:?}) and R ({r_pos:?}) must stay well separated"
+                );
+                for (handle, hp, _) in handles(cfg) {
+                    let hp_scr =
+                        Pos2::new(canvas.min.x + hp.x * scale, canvas.min.y + hp.y * scale);
+                    assert!(
+                        l_pos.distance(hp_scr) >= 16.0,
+                        "{name}@{scale}: L ({l_pos:?}) is only {:.1} pt from {handle:?} ({hp_scr:?})",
+                        l_pos.distance(hp_scr)
+                    );
+                    assert!(
+                        r_pos.distance(hp_scr) >= 16.0,
+                        "{name}@{scale}: R ({r_pos:?}) is only {:.1} pt from {handle:?} ({hp_scr:?})",
+                        r_pos.distance(hp_scr)
+                    );
+                }
+            }
+        }
+
+        let full_canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 480.0));
+        let l_def = wing_hinge_label_pos(&default_cfg, 0, full_canvas, 1.0);
+        let r_def = wing_hinge_label_pos(&default_cfg, 1, full_canvas, 1.0);
+        assert!(l_def.x < default_cfg.tracking.left.hinge.x);
+        assert!(r_def.x > default_cfg.tracking.right.hinge.x);
+        assert!(
+            (l_def.y - r_def.y).abs() < 0.5,
+            "symmetric default fly L/R y must match"
+        );
+
+        // Downward-facing Bogong moth (left.hinge.x > right.hinge.x): L sits right, R sits left!
+        let l_moth = wing_hinge_label_pos(&moth_cfg, 0, full_canvas, 1.0);
+        let r_moth = wing_hinge_label_pos(&moth_cfg, 1, full_canvas, 1.0);
+        assert!(
+            l_moth.x > moth_cfg.tracking.left.hinge.x,
+            "moth L ({l_moth:?}) must sit outward right of left.hinge.x ({})",
+            moth_cfg.tracking.left.hinge.x
+        );
+        assert!(
+            r_moth.x < moth_cfg.tracking.right.hinge.x,
+            "moth R ({r_moth:?}) must sit outward left of right.hinge.x ({})",
+            moth_cfg.tracking.right.hinge.x
+        );
+
+        // Compact window with floating Settings open + pinned 4x loupe on Left hinge (x = 296 < 320):
+        // the loupe MUST pick the unobstructed left side, and floating Settings scroll content must
+        // clip cleanly >= 12 pt above the card's bottom rounded border!
+        let ctx = egui::Context::default();
+        style_workspace(&ctx, ThemeMode::Dark);
+        let mut app = quiet_app(Config::default());
+        app.texture = Some(ctx.load_texture(
+            "cam_loupe",
+            egui::ColorImage::filled([640, 480], Color32::DARK_GRAY),
+            egui::TextureOptions::LINEAR,
+        ));
+        app.show_settings = true;
+        app.view_prefs.show_magnifier = true;
+        app.last_handle = Some(Handle::Hinge(0));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(620.0, 480.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.workspace(ui, &State::default()),
+        );
+        out.textures_delta.clear();
+        assert!(app.loupe_active);
+        let loupe_rect = app.loupe_rect.expect("loupe rect recorded");
+        assert!(
+            loupe_rect.right() < 280.0,
+            "loupe ({loupe_rect:?}) must move to unobstructed left side away from floating Settings"
+        );
+        let card_rect = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill == SURFACE && r.rect.left() > 260.0 && r.rect.height() > 240.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .max_by(|a, b| a.height().total_cmp(&b.height()))
+            .expect("floating Settings card rect");
+        let card_bottom = card_rect.bottom();
+        let mut checked_rows = 0usize;
+        for s in &out.shapes {
+            if let egui::Shape::Text(text) = &s.shape
+                && s.clip_rect.left() >= card_rect.left()
+                && card_rect.contains(text.pos)
+                && !["Settings", "· drag", "Close", "Undo", "Redo"].contains(&text.galley.text())
+            {
+                checked_rows += 1;
+                assert!(
+                    s.clip_rect.bottom() <= card_bottom - 12.0,
+                    "floating Settings row {:?} clip_rect.bottom() ({}) is too close to card_bottom ({card_bottom})",
+                    text.galley.text(),
+                    s.clip_rect.bottom()
+                );
+            }
+        }
+        assert!(
+            checked_rows >= 8,
+            "expected to inspect floating Settings scroll rows, found {checked_rows}"
+        );
+
+        // Also verify "Detector", "Primary edge", and selected ComboBox values are unclipped inside compact floating Settings!
+        let tall_compact = Rect::from_min_size(Pos2::ZERO, Vec2::new(440.0, 820.0));
+        let mut out_tall = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(tall_compact),
+                ..Default::default()
+            },
+            |ui| app.workspace(ui, &State::default()),
+        );
+        out_tall.textures_delta.clear();
+        for label in ["Detector", "Primary edge", "Strongest"] {
+            assert!(
+                out_tall.shapes.iter().any(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        text.galley.text() == label
+                            && shape
+                                .clip_rect
+                                .intersect(tall_compact)
+                                .expand(1.0)
+                                .contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+                    } else {
+                        false
+                    }
+                }),
+                "{label} is clipped or missing in 440px floating Settings"
+            );
+        }
     }
 }

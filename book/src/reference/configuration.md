@@ -24,7 +24,8 @@ acquisition**. Everything else applies to the next frame.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `source.kind` | `"camera"` | `"camera"`, `"video"`, `"network"` (through FFmpeg) or `"demo"` (simulated fly) |
-| `source.device` | `"auto"` | Camera: `"auto"`, an exact hardware ID, a number from `--list-cameras`, a device path, or part of the name ([choosing a camera](../guide/cameras.md#choosing-a-camera)) |
+| `source.device` | `"auto"` | Camera: `"auto"`, an exact hardware/port ID, `serial:<SERIAL>`, a number from `--list-cameras`, a device path, or a unique name ([choosing a camera](../guide/cameras.md#choosing-a-camera)) |
+| `source.serial` | | Optional exact USB camera hardware serial number (`kind = "camera"`), omitted from saved TOML when unset |
 | `source.path` | | Video file (`kind = "video"`) |
 | `source.repeat` | `false` | Video: loop at the end |
 | `source.realtime` | `true` | Video: play at the recorded frame rate; `false` processes as fast as possible |
@@ -121,5 +122,25 @@ The other shipped configs are in
 
 ## Rig manifests
 
-`rigs.toml` lists rigs to start together; its keys are in
-[Several rigs at once](../guide/rigs.md#manifest-keys).
+`rigs.toml` lists rigs to start together (`rekkefly --rigs rigs.toml`); see
+[Several rigs at once](../guide/rigs.md#manifest-keys). `tests/docs.rs` checks
+that every key of `RigSet` (`[layout]` and `[[rigs]]`) appears here:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `layout.mode` | `"grid"` | Multi-window arrangement: `"grid"`, `"cascade"` or `"free"` |
+| `layout.columns` | | Optional fixed column count, `1–16` (omitted = `ceil(sqrt(N))`) |
+| `layout.rows` | | Optional fixed row count, `1–16` (omitted = `ceil(N / columns)`) |
+| `layout.monitor` | | Optional target display index (`0` = primary) |
+| `layout.gap` | `6.0` | Inter-tile spacing in logical points (`0–64`) |
+| `rigs.label` | | Label for window title, logs and recording folders (`VR1`..`VR16` map to ports `9871..9886`) |
+| `rigs.config` | `<label>.toml` | Path to this rig's `.toml` config (created on first launch if missing) |
+| `rigs.serial` | | Exact USB hardware serial number for this rig's camera |
+| `rigs.device` | | Camera selector (`"auto"`, `usb:…`, `usb-port:…`, index, path or unique name) |
+| `rigs.video` | | Video path to replay instead of a camera |
+| `rigs.slot` | sequential | Explicit 0-based grid cell index |
+| `rigs.zmq_port` | | Kinefly-format ZMQ publisher port |
+| `rigs.udp_port` | | Local UDP sender port |
+| `rigs.udp_target` | | UDP receiver `IP:port` |
+| `rigs.record` | `false` | Start recording immediately on launch |
+| `rigs.enabled` | `true` | Include this rig when launching the manifest |

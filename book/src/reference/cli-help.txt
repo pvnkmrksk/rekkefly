@@ -36,6 +36,9 @@ Options:
       --device <DEVICE>
           Use this camera for this run: auto, a number from --list-cameras, a hardware ID, device path or part of the camera name. Not saved to the config
 
+      --serial <SERIAL>
+          Use the camera with this exact USB hardware serial for this run. Not saved to the config
+
       --video <FILE>
           Track this video file for this run (same as the VIDEO argument)
 
@@ -69,6 +72,27 @@ Options:
       --no-camera-fallback
           Fail if the requested camera cannot open; never substitute sample/demo input. Independent of supervision: closing the launcher does not stop this app
 
+      --grid [<CxR|auto|off>]
+          Arrange GUI window(s) on a grid: auto (default when bare), off, or COLSxROWS (e.g. 2x2, 4x4)
+
+      --grid-slot <SLOT/TOTAL>
+          Zero-based grid slot and total slots for this window (e.g. 0/4)
+
+      --window-size <WxH>
+          Logical inner window size in points for this run (e.g. 640x480)
+
+      --window-position <X,Y>
+          Logical outer window top-left position in points (e.g. 0,24 or -1920,0)
+
+      --monitor <INDEX>
+          Target display index for this window or rig set (0 = primary)
+
+      --control-bind <IP:PORT>
+          Bind the live HTTP MCP control server to this IP:port for this run
+
+      --dry-run
+          Validate configuration or rig manifest and print the resolved launch plan without starting capture
+
       --init
           Create a sample configuration at --config and exit (never overwrites)
 
@@ -88,7 +112,7 @@ Options:
           Benchmark processing of a fixed synthetic frame; does not acquire a camera
 
       --json
-          Print machine-readable JSON (with --list-cameras, --benchmark, --headless)
+          Print machine-readable JSON (with --list-cameras, --benchmark, --headless, --rigs --dry-run)
 
       --screenshot <SCREENSHOT>
           Capture the GUI to a PNG after two seconds, then exit
@@ -174,6 +198,9 @@ Options:
           Keep every Nth frame
           
           [default: 1]
+
+      --json
+          Print the clip summary as JSON
 
   -h, --help
           Print help (see a summary with '-h')

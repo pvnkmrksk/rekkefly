@@ -75,10 +75,10 @@ This README is the tour. The [documentation](https://pvnkmrksk.github.io/rekkefl
 
 | Computer | Download | Install |
 | --- | --- | --- |
-| Mac, Apple silicon (M1 and later) | `Rekkefly-0.6.6-macos-arm64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
-| Mac, Intel | `Rekkefly-0.6.6-macos-x64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
-| Windows 10/11 | `Rekkefly-0.6.6-windows-x64-setup.exe` | Run it. No administrator rights needed |
-| Ubuntu 22.04 or newer | `rekkefly_0.6.6_amd64.deb` | `sudo apt install ./rekkefly_0.6.6_amd64.deb` |
+| Mac, Apple silicon (M1 and later) | `Rekkefly-0.7.0-macos-arm64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
+| Mac, Intel | `Rekkefly-0.7.0-macos-x64.dmg` | Open it and drag **Rekkefly** onto **Applications** |
+| Windows 10/11 | `Rekkefly-0.7.0-windows-x64-setup.exe` | Run it. No administrator rights needed |
+| Ubuntu 22.04 or newer | `rekkefly_0.7.0_amd64.deb` | `sudo apt install ./rekkefly_0.7.0_amd64.deb` |
 
 On a Mac, the first launch may be blocked because the app is not notarized. See [Mac: first launch](#mac-first-launch).
 
@@ -281,7 +281,7 @@ claude mcp add rekkefly -- rekkefly mcp
 # Mac app: claude mcp add rekkefly -- /Applications/Rekkefly.app/Contents/MacOS/rekkefly mcp
 ```
 
-It has 15 tools ([reference](https://pvnkmrksk.github.io/rekkefly/docs/reference/mcp-tools.html)). `list_cameras`, `list_configs` and `get_config` find things. `update_config` makes validated edits that keep the file's comments. `start_rig`, `launch_rigs`, `stop_rig`, `record` and `save_background` run rigs. `rig_status` reads live angles, and `measure` summarises every frame of a trial. `snapshot` returns an image of the frame with the tracking drawn on it, so the agent can *see* whether the markers fit. `track_video`, `clip_video` and `benchmark` work offline. Setup for each client, the tool reference and an example session are in [docs/mcp.md](docs/mcp.md).
+It has 19 tools ([reference](https://pvnkmrksk.github.io/rekkefly/docs/reference/mcp-tools.html)). `list_cameras`, `list_configs`, `list_instances` and `get_config` find things. `update_config` makes validated edits that keep the file's comments. `start_rig`, `launch_rigs`, `control_rig`, `stop_rig`, `record` and `save_background` run and arrange headless rigs and live GUI windows. `rig_status` reads live angles, and `measure` summarises every frame of a trial. `snapshot` and `gui_inspect` return overlay frames, profiles and live window screenshots so the agent can *see* whether the markers fit. `track_video`, `clip_video`, `evaluate_tracking` and `benchmark` work offline. Setup for each client, the tool reference and an example session are in [docs/mcp.md](docs/mcp.md).
 
 **Scripts.** Everything also works from the command line, with machine-readable output:
 
@@ -571,7 +571,7 @@ The installer puts Rekkefly under `%LOCALAPPDATA%\Programs\Rekkefly`, with Start
 
 ### Ubuntu
 
-`sudo apt install ./rekkefly_0.6.6_amd64.deb` puts `rekkefly` on your PATH and adds a menu entry with **Start all rigs** and **Open the Bogong moth example** actions. Configs live in `~/.config/rekkefly/configs`. Builds target Ubuntu 22.04 and newer on x86-64.
+`sudo apt install ./rekkefly_0.7.0_amd64.deb` puts `rekkefly` on your PATH and adds a menu entry with **Start all rigs** and **Open the Bogong moth example** actions. Configs live in `~/.config/rekkefly/configs`. Builds target Ubuntu 22.04 and newer on x86-64.
 
 ### Portable folders
 

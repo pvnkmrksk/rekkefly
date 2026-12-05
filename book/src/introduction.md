@@ -38,9 +38,11 @@ edge it found (thin). The window, with its debug traces, is shown in
 
 ## Current release
 
-[Rekkefly 0.6.6](https://github.com/pvnkmrksk/rekkefly/releases/tag/v0.6.6)
-fixes direct macOS camera startup when AVFoundation rejects an advertised mode.
-See the [camera guide](guide/cameras.md) and [Install](getting-started/install.md).
+[Rekkefly 0.7.0](https://github.com/pvnkmrksk/rekkefly/releases/tag/v0.7.0)
+adds cross-OS USB camera serial binding, multi-rig window grid layout, live GUI
+MCP control, MATREX VR provenance and recording sidecars, and a 2.4× faster
+zero-allocation detector. See the [camera guide](guide/cameras.md),
+[several rigs](guide/rigs.md) and [Install](getting-started/install.md).
 
 ## Where to start
 

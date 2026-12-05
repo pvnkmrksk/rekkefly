@@ -1,14 +1,14 @@
-## 0.6.6 — Camera binding, reconnection and MATREX VR recording
+## 0.7.0 — Cross-OS camera serials, multi-rig grid layout, live GUI MCP control and 2.4× faster detector
 
-- Bind a rig to its camera with the hardware ID shown by `rekkefly --list-cameras`.
-  Linux USB serial bindings use HejjéTrac’s ID format and follow the camera when
-  its device number changes.
-- If an established camera stream drops out, Rekkefly retries it and keeps the
-  active take open. Exact frame timestamps and the completion receipt preserve
-  evidence of the interruption.
-- MATREX VR can stop and finalize its take while the camera is offline. Video
-  and receipts are saved under the per-run, per-rig directory supplied by MATREX
-  VR for archive and replay.
+- **Cross-OS USB camera serial binding.** Pin rigs to hardware serial numbers (`source.serial`, `--serial`, `serial:<SERIAL>`, and `[[rigs]].serial`) across Linux (`sysfs`), macOS (`IOKit` `IOUSBHostDevice`), and Windows (`CfgMgr32`). Duplicate factory serials (`hardware_id_ambiguous`) automatically fall back to physical `usb-port:…` selectors, and non-unique camera names or shared cameras across rigs fail closed instead of risking silent arena swaps.
+- **Multi-rig window grid layout and `VR1`–`VR16` presets.** Arrange arenas across any display with `[layout]` in `rigs.toml`, `--grid [CxR|auto|off]`, `--grid-slot SLOT/TOTAL`, `--window-size`, `--window-position`, `--monitor`, and `--dry-run [--json]`, with canonical `VR1`..`VR16` ZMQ/UDP port presets and diagonal cascade on **New window**.
+- **Live GUI + headless MCP agent control.** Running GUI windows expose an authenticated loopback Streamable HTTP bridge (`POST /mcp` with `0600` PID receipts) so `rekkefly mcp` seamlessly discovers, screenshots, inspects, and drives open windows alongside headless rigs through 19 tools including `list_instances`, `control_rig`, `gui_inspect`, and `evaluate_tracking`.
+- **MATREX VR provenance, fallback output safety, and sync sidecars.** Live ZMQ frames carry `source_kind`, `source_fallback`, and `session_id`; GUI sample-video fallback pauses all ZMQ, UDP, and JSONL outputs (`Outputs paused (sample)`) until **Retry camera** succeeds; and experiment recordings support `recording_metadata`, `recording_tuning.encoding`, atomic `recording.json` + monotonic/Unix-ns `recording-events.jsonl` sync sidecars, and `frames.jsonl` timestamp replay in `rekkefly track`.
+- **Precision GUI workspace.** Compact rig tiles scale down to `96×96` pt with a non-occluding floating **Settings** inspector, automatic **4× precision magnifier loupe** during marker drags, primary degrees readout, contrast-pill `L`/`R` wing badges, **Pause / Step** controls, 32-step **Undo / Redo**, and `.rekkefly/<stem>.view.json` presentation sidecars.
+- **2.4× faster, zero-allocation, bit-exact `wing_blur` detector.** Dual-scale prefix-sum shoulder scoring, radius-aware inner-band morphological opening, valley-aware lobe splitting, 3-point parabolic sub-bin peak interpolation, zero steady-state capture-thread allocations (`Tracker::process_into`), and pure IEEE-754 bit-exact trigonometry across macOS, Linux, and Windows.
 
 [Camera guide](https://pvnkmrksk.github.io/rekkefly/docs/guide/cameras.html) ·
-[Recording guide](https://pvnkmrksk.github.io/rekkefly/docs/guide/recording.html#experiment-owned-recording)
+[Several rigs](https://pvnkmrksk.github.io/rekkefly/docs/guide/rigs.html) ·
+[AI agents (MCP)](https://pvnkmrksk.github.io/rekkefly/docs/guide/agents.html) ·
+[Recording guide](https://pvnkmrksk.github.io/rekkefly/docs/guide/recording.html#experiment-owned-recording) ·
+[The window](https://pvnkmrksk.github.io/rekkefly/docs/guide/app.html)

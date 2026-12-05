@@ -52,23 +52,22 @@ pub fn sin_cos_f32(x: f32) -> (f32, f32) {
     let r = ((xd - kf * PIO2_HI) - kf * PIO2_MID) - kf * PIO2_LO;
     let z = r * r;
 
-    let sin_r = r
-        + (r * z)
-            * (-1.0 / 6.0
-                + z * (1.0 / 120.0
-                    + z * (-1.0 / 5_040.0
-                        + z * (1.0 / 362_880.0
-                            + z * (-1.0 / 39_916_800.0
-                                + z * (1.0 / 6_227_020_800.0 - z / 1_307_674_368_000.0))))));
+    let mut sin_poly = 1.0 / 6_227_020_800.0 - z / 1_307_674_368_000.0;
+    sin_poly = -1.0 / 39_916_800.0 + z * sin_poly;
+    sin_poly = 1.0 / 362_880.0 + z * sin_poly;
+    sin_poly = -1.0 / 5_040.0 + z * sin_poly;
+    sin_poly = 1.0 / 120.0 + z * sin_poly;
+    sin_poly = -1.0 / 6.0 + z * sin_poly;
+    let sin_r = r + (r * z) * sin_poly;
 
     let z2 = z * z;
-    let cos_r = (1.0 - 0.5 * z)
-        + z2 * (1.0 / 24.0
-            + z * (-1.0 / 720.0
-                + z * (1.0 / 40_320.0
-                    + z * (-1.0 / 3_628_800.0
-                        + z * (1.0 / 479_001_600.0
-                            + z * (-1.0 / 87_178_291_200.0 + z / 20_922_789_888_000.0))))));
+    let mut cos_poly = -1.0 / 87_178_291_200.0 + z / 20_922_789_888_000.0;
+    cos_poly = 1.0 / 479_001_600.0 + z * cos_poly;
+    cos_poly = -1.0 / 3_628_800.0 + z * cos_poly;
+    cos_poly = 1.0 / 40_320.0 + z * cos_poly;
+    cos_poly = -1.0 / 720.0 + z * cos_poly;
+    cos_poly = 1.0 / 24.0 + z * cos_poly;
+    let cos_r = (1.0 - 0.5 * z) + z2 * cos_poly;
 
     let (s, c) = match k & 3 {
         0 => (sin_r, cos_r),
@@ -157,14 +156,14 @@ pub fn atan2_f32(y: f32, x: f32) -> f32 {
 
     let u = (t - center) / (1.0 + t * center);
     let u2 = u * u;
-    let poly = u
-        + (u * u2)
-            * (-1.0 / 3.0
-                + u2 * (1.0 / 5.0
-                    + u2 * (-1.0 / 7.0
-                        + u2 * (1.0 / 9.0
-                            + u2 * (-1.0 / 11.0
-                                + u2 * (1.0 / 13.0 + u2 * (-1.0 / 15.0 + u2 / 17.0)))))));
+    let mut p = -1.0 / 15.0 + u2 / 17.0;
+    p = 1.0 / 13.0 + u2 * p;
+    p = -1.0 / 11.0 + u2 * p;
+    p = 1.0 / 9.0 + u2 * p;
+    p = -1.0 / 7.0 + u2 * p;
+    p = 1.0 / 5.0 + u2 * p;
+    p = -1.0 / 3.0 + u2 * p;
+    let poly = u + (u * u2) * p;
 
     let mut angle = atan_c + poly;
     if swapped {
@@ -195,17 +194,17 @@ pub fn exp_f32(x: f32) -> f32 {
     let kf = round_even_small(xd * LOG2_E);
     let k = kf as i64;
     let r = ((xd - kf * LN2_HI) - kf * LN2_MID) - kf * LN2_LO;
-    let poly = 1.0
-        + r * (1.0
-            + r * (1.0 / 2.0
-                + r * (1.0 / 6.0
-                    + r * (1.0 / 24.0
-                        + r * (1.0 / 120.0
-                            + r * (1.0 / 720.0
-                                + r * (1.0 / 5_040.0
-                                    + r * (1.0 / 40_320.0
-                                        + r * (1.0 / 362_880.0
-                                            + r * (1.0 / 3_628_800.0 + r / 39_916_800.0))))))))));
+    let mut poly = 1.0 / 3_628_800.0 + r / 39_916_800.0;
+    poly = 1.0 / 362_880.0 + r * poly;
+    poly = 1.0 / 40_320.0 + r * poly;
+    poly = 1.0 / 5_040.0 + r * poly;
+    poly = 1.0 / 720.0 + r * poly;
+    poly = 1.0 / 120.0 + r * poly;
+    poly = 1.0 / 24.0 + r * poly;
+    poly = 1.0 / 6.0 + r * poly;
+    poly = 1.0 / 2.0 + r * poly;
+    poly = 1.0 + r * poly;
+    poly = 1.0 + r * poly;
     let scale = f64::from_bits(((1023 + k) as u64) << 52);
     (poly * scale) as f32
 }

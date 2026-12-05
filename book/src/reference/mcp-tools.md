@@ -12,35 +12,45 @@ example session: [AI agents (MCP)](../guide/agents.md).
 | --- | --- | --- |
 | [`list_cameras`](#list_cameras) | List cameras | Yes |
 | [`list_configs`](#list_configs) | List rig configs | Yes |
+| [`list_instances`](#list_instances) | List live Rekkefly instances | Yes |
 | [`get_config`](#get_config) | Read a config | Yes |
 | [`update_config`](#update_config) | Change a config | No |
 | [`start_rig`](#start_rig) | Start a rig | No |
 | [`launch_rigs`](#launch_rigs) | Start every rig in a manifest | No |
 | [`rig_status`](#rig_status) | Rig status and live angles | Yes |
+| [`control_rig`](#control_rig) | Control a running rig or GUI window | No |
+| [`gui_inspect`](#gui_inspect) | Inspect or drive a live GUI window | No |
 | [`measure`](#measure) | Measure a rig for a while | Yes |
 | [`stop_rig`](#stop_rig) | Stop a rig | No |
 | [`record`](#record) | Start or stop recording | No |
 | [`save_background`](#save_background) | Save the background | No |
 | [`snapshot`](#snapshot) | Look at the tracking | Yes |
 | [`track_video`](#track_video) | Track a video file | No |
+| [`evaluate_tracking`](#evaluate_tracking) | Evaluate tracking accuracy and speed | Yes |
 | [`clip_video`](#clip_video) | Cut a video | No |
 | [`benchmark`](#benchmark) | Measure tracking speed | Yes |
 
 ## list_cameras
 
-Cameras this computer can open, with the numbers to use as `device`.
+Cameras this computer can open, returning both display strings (`cameras`) and structured `devices` with USB serial numbers, persistent hardware IDs, port IDs, duplicate-serial flags (`hardware_id_ambiguous`), occupancy (`in_use_by`), backend indices and `preferred_selector`.
 
 No arguments.
 
 ## list_configs
 
-Every rig config (.toml) in the config folder with its camera or video, outputs and whether it is running, plus rig manifests (rigs.toml).
+Every rig config (.toml) in the config folder with its camera or video, outputs and whether it is running headless or open in a live GUI window, plus rig manifests (rigs.toml).
+
+No arguments.
+
+## list_instances
+
+Discover all running Rekkefly GUI windows and headless MCP rigs on this computer, with their PID, instance label, config path, live control URL and current status.
 
 No arguments.
 
 ## get_config
 
-A rig config as JSON (every field) and as its commented TOML file, which explains each setting.
+A rig config as JSON (every field) and as its commented TOML file, reading live in-memory state if open in a GUI window.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -48,7 +58,7 @@ A rig config as JSON (every field) and as its commented TOML file, which explain
 
 ## update_config
 
-Change fields of a rig config and save it (comments in the file are kept). `changes` is a JSON merge patch on the get_config JSON, for example {"tracking": {"left": {"spike_width_deg": 6}}} or {"head": {"x": 320, "y": 170}}. Invalid values are rejected and nothing is written. A rig running this config picks up marker and detector changes at once; source and output changes need a restart.
+Change fields of a rig config and save it (comments in the file are kept). `changes` is a JSON merge patch on the get_config JSON, for example {"tracking": {"left": {"spike_width_deg": 6}}} or {"head": {"x": 320, "y": 170}}. Invalid values are rejected and nothing is written. Applies immediately to any headless or live GUI rig running this config without overwrite races.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -58,18 +68,19 @@ Change fields of a rig config and save it (comments in the file are kept). `chan
 
 ## start_rig
 
-Start tracking headless with a config and publish its outputs (Kinefly ZMQ, UDP). Give a camera `device`, a `video` file or `demo` to override the config's source for this run only; the other overrides apply to this run only too. Returns the rig's status once it shows its first frame (or fails).
+Start tracking headless with a config and publish its outputs (Kinefly ZMQ, UDP). Give a camera `serial` or `device`, a `video` file or `demo` to override the config's source for this run only; the other overrides apply to this run only too. Returns the rig's status once it shows its first frame (or fails).
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `config` | string |  | A config name or path. Default: the next free rig config (camera-a, camera-b, …). |
 | `demo` | boolean |  | Track the simulated fly for this run. |
-| `device` | string |  | Camera for this run: auto, a hardware ID or number from list_cameras, a device path or part of the name. |
+| `device` | string |  | Camera for this run: auto, a hardware ID or number from list_cameras, a device path or unique name. |
 | `fast` | boolean |  | With a video: as fast as possible instead of at its frame rate. |
 | `frames` | integer, ≥ 0 |  | Stop after this many frames. |
 | `label` | string |  | Label (instance name) for this run; also the rig's id here. |
 | `loop` | boolean |  | With a video: play it in a loop. |
 | `record` | boolean |  | Record video from the start. |
+| `serial` | string |  | Exact USB hardware serial number for this run. |
 | `udp_port` | integer, ≥ 0 |  | Send UDP measurements from this local port for this run. |
 | `udp_target` | string |  | Send UDP measurements to this IP:port for this run. |
 | `video` | string |  | Track this video file for this run (AVI natively; other formats need FFmpeg). Uses the video's own markers if it has them. |
@@ -89,56 +100,84 @@ Start every enabled rig in a rig manifest (rigs.toml): each with its own label, 
 
 ## rig_status
 
-Status of one running rig (or all): frames, frame rate, tracking time, the latest wing angles in degrees (left, right, L−R, head, abdomen), recording and outputs.
+Status of one running headless or GUI rig (or all): frames, frame rate, tracking time, latest wing angles in degrees (left, right, L−R, head, abdomen), recording progress/finalizations and outputs.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `rig` | string |  | A running rig's label, as rig_status lists it. |
+| `rig` | string |  | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
+
+## control_rig
+
+Send an operational command (pause, resume, start, stop, step, retry_camera, load_background, window_layout, arrange_grid, or set_view) to a running headless or GUI rig, or arrange_grid across all open GUI windows.
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `args` | object |  | Optional arguments (e.g. {size: [640, 480], position: [0, 28], grid: {columns: 2, rows: 2, slot: 0}} or {diagnostics: true, overlays: true}). |
+| `command` | string: `"pause"`, `"resume"`, `"start"`, `"stop"`, `"step"`, `"retry_camera"`, `"load_background"`, `"window_layout"`, `"arrange_grid"`, `"set_view"` | Yes | Operational command to run. |
+| `rig` | string |  | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
+
+## gui_inspect
+
+Inspect native GUI viewport surfaces (`action = "surfaces"`), capture the rendered window as a PNG (`action = "screenshot"`), or inject synthetic clicks/drags/keys (`action = "ui"`).
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `action` | string: `"surfaces"`, `"screenshot"`, `"ui"` | Yes | GUI inspection or interaction action. |
+| `path` | string |  | With action="screenshot": optional file path to also write the PNG. |
+| `rig` | string |  | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
+| `ui` | object |  | With action="ui": {action: "click"\|"move"\|"press"\|"release"\|"drag"\|"scroll"\|"key"\|"text", x, y, to_x, to_y, button, key, text, ctrl, shift, alt, command}. |
 
 ## measure
 
-Collect every frame of a running rig for some seconds and summarise each angle in degrees (frames measured, mean, spread, minimum, maximum), for example the mean L−R of a trial. skipped_frames counts gaps in the camera's frame numbers: exposures the camera dropped, or that could not be delivered. Optionally writes every frame to a CSV. Blocks for `seconds`.
+Collect every frame of a running rig for some seconds and summarise each angle in degrees (frames measured, mean, spread, minimum, maximum), for example the mean L−R of a trial. skipped_frames counts gaps in the camera's frame numbers. Optionally writes every frame to a CSV. Blocks for `seconds`.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `csv` | string |  | Also write every frame here (degrees). |
-| `rig` | string | Yes | A running rig's label, as rig_status lists it. |
+| `rig` | string | Yes | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
 | `seconds` | number, ≥ 0 |  | How long to measure (default 5, at most 600). |
 
 ## stop_rig
 
-Stop a rig (or every rig if none is named), finishing any recording, and return its final status.
+Stop a rig (or every headless rig started here if none is named), finishing any recording, and return its final status.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `rig` | string |  | A running rig's label, as rig_status lists it. |
+| `rig` | string |  | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
 
 ## record
 
-Start or stop recording a running rig's camera to its recording folder (MJPEG AVI by default).
+Start or stop recording a running headless or GUI rig, waiting up to 15 s for the first accepted frame on start and for complete writer finalization (`accepted == written`) on stop.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
+| `directory` | string |  | Optional target directory for an owned take (start) or expected directory (stop). |
 | `enabled` | boolean | Yes | true starts, false stops. |
-| `rig` | string | Yes | A running rig's label, as rig_status lists it. |
+| `encoding` | string: `"configured"`, `"mjpeg"`, `"png"`, `"raw"` |  | Alias for format (MATREX VR recording_tuning compatibility). |
+| `format` | string: `"configured"`, `"mjpeg"`, `"png"`, `"raw"` |  | Optional recording codec override. |
+| `recording_metadata` | object |  | Optional experiment/trial metadata ({experiment_id, trial_id, trigger_id, trigger_unix_ns, tags}). |
+| `rig` | string | Yes | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
+| `stop_request_id` | string |  | Optional 32-hex stop request token when stopping an owned take. |
 
 ## save_background
 
-Save the rig's next frame as its background image, for background subtraction. Capture an empty scene first.
+Save a running headless or GUI rig's next frame as its background image, for background subtraction. Capture an empty scene first.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `rig` | string | Yes | A running rig's label, as rig_status lists it. |
+| `rig` | string | Yes | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
 
 ## snapshot
 
-An image of a frame with the tracking drawn on it (body axis, sectors, detected edges) and its angles. Use `rig` for the latest live frame, or `video` (with `frame` and optionally `config`) for any frame of a file. Check this after moving markers.
+An image of a frame with the tracking drawn on it (body axis, sectors, detected edges) and its angles. Works on live headless or GUI rigs (`rig`) or any indexed frame of a video file (`video` + `frame`, O(1) indexed seek on AVI). Pass `include_profiles: true` to inspect raw/filtered angular profiles and candidate edge gradients.
 
 | Argument | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `config` | string |  | With video: the config whose markers to use (default: the video's own, or the defaults). |
-| `frame` | integer, ≥ 0 |  | With video: the frame number (default 0). |
-| `rig` | string |  | A running rig's label, as rig_status lists it. |
+| `difference` | boolean |  | Render the background-subtracted foreground frame when available. |
+| `frame` | integer, ≥ 0 |  | With video: the zero-based frame number (default 0; O(1) seek on AVI). |
+| `include_profiles` | boolean |  | Include raw/filtered angular profiles, candidate gradients, peak_gradient, threshold and ROI coverage. |
+| `rig` | string |  | A running headless or GUI rig's label (or config name), as rig_status / list_instances lists it. |
 | `video` | string |  | A video file, instead of a running rig. |
 | `width` | integer, ≥ 0 |  | Image width in pixels (default 640). |
 
@@ -152,9 +191,26 @@ Track every frame of a video as fast as possible and summarise it: frames per se
 | `csv` | string |  | Write per-frame angles here. |
 | `frames` | integer, ≥ 0 |  | Stop after this many frames. |
 | `jsonl` | string |  | Write full measurements here. |
-| `method` | string: `"robust"`, `"classic"` |  | Override the wing detector: robust (ignores legs and antennae) or classic (Kinefly's strongest edge). |
+| `method` | string: `"robust"`, `"classic"`, `"centroid"` |  | Override the wing detector: robust (ignores legs and antennae), classic (Kinefly's strongest edge) or centroid. |
 | `video` | string | Yes | The video file. |
 | `video_markers` | boolean |  | Use the video's own markers (a .toml beside it) even when a config is given. |
+
+## evaluate_tracking
+
+Run deterministic synthetic ground-truth intrusion evaluation (clean, legs_kicks, antennae, reaching_legs, faint_wings, noisy_faint_reaching, or all) or evaluate an offline video file, reporting error percentiles (median, p95, p99, max, >4° count) and µs/frame speed.
+
+| Argument | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `config` | string |  | Optional config name or path. |
+| `csv` | string |  | With video: optional CSV output path. |
+| `frames` | integer, ≥ 0 |  | Frames to evaluate (default 180 for synthetic, full video for video). |
+| `jsonl` | string |  | With video: optional JSONL output path. |
+| `method` | string: `"robust"`, `"classic"`, `"centroid"` |  | Detector method (default robust). |
+| `noise` | number, ≥ 0 |  | Override synthetic Gaussian sensor noise in gray levels. |
+| `scenario` | string: `"clean"`, `"legs_kicks"`, `"antennae"`, `"reaching_legs"`, `"faint_wings"`, `"noisy_faint_reaching"`, `"all"` |  | Synthetic intrusion scenario (default legs_kicks). |
+| `subtract_background` | boolean |  | Use background subtraction in synthetic evaluation (default true). |
+| `video` | string |  | Optional video file to evaluate; omit to run synthetic ground-truth scenarios. |
+| `video_markers` | boolean |  | With video: use the video's own markers. |
 
 ## clip_video
 

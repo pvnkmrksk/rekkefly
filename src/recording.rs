@@ -102,6 +102,48 @@ impl RecordingMetadata {
         }
         Ok(())
     }
+
+    /// Parses canonical `RecordingMetadata` or coerces flat agent key-value objects into `tags`.
+    pub fn parse_flexible(value: &Value) -> Result<Self> {
+        if let Ok(strict) = serde_json::from_value::<Self>(value.clone()) {
+            strict.validate()?;
+            return Ok(strict);
+        }
+        let obj = value
+            .as_object()
+            .context("recording_metadata must be a JSON object")?;
+        let mut canonical = Map::new();
+        let mut extra_tags = match obj.get("tags") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(v) => serde_json::from_value::<BTreeMap<String, String>>(v.clone())
+                .context("recording_metadata.tags must map strings to strings")?,
+        };
+        for (k, v) in obj {
+            match k.as_str() {
+                "experiment_id" | "trial_id" | "trigger_id" | "trigger_unix_ns" => {
+                    canonical.insert(k.clone(), v.clone());
+                }
+                "tags" => {}
+                _ => {
+                    let rendered = match v {
+                        Value::Null => continue,
+                        Value::String(s) => s.clone(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        other => bail!(
+                            "recording_metadata.{k} must be a string, number, or boolean (got {other})"
+                        ),
+                    };
+                    extra_tags.insert(k.clone(), rendered);
+                }
+            }
+        }
+        canonical.insert("tags".into(), serde_json::to_value(extra_tags)?);
+        let parsed: Self = serde_json::from_value(Value::Object(canonical))
+            .context("Invalid recording_metadata")?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
 }
 
 /// Options parsed from MATREX VR / live-control `record_start` requests.
@@ -230,8 +272,32 @@ pub struct RecorderProvenance {
 }
 impl RecorderProvenance {
     pub fn from_config(config: &Config) -> Self {
+        let mut camera_serial = None;
+        let mut camera_hardware_id = None;
+        let mut camera_port_id = None;
         let source_kind = match &config.source {
-            SourceConfig::Camera { .. } => "camera",
+            SourceConfig::Camera { device, serial, .. } => {
+                camera_serial = serial
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let trimmed = device.trim();
+                if trimmed.starts_with("usb:")
+                    || trimmed.starts_with("avfoundation:")
+                    || trimmed.starts_with("mediafoundation:")
+                {
+                    camera_hardware_id = Some(trimmed.to_owned());
+                } else if trimmed.starts_with("usb-port:") {
+                    camera_port_id = Some(trimmed.to_owned());
+                } else if let Some(s) = trimmed.strip_prefix("serial:")
+                    && camera_serial.is_none()
+                    && !s.trim().is_empty()
+                {
+                    camera_serial = Some(s.trim().to_owned());
+                }
+                "camera"
+            }
             SourceConfig::Video { .. } => "video",
             SourceConfig::Demo { .. } => "demo",
             SourceConfig::Network { .. } => "network",
@@ -241,9 +307,9 @@ impl RecorderProvenance {
             session_id: None,
             source_kind,
             source: String::new(),
-            camera_serial: None,
-            camera_hardware_id: None,
-            camera_port_id: None,
+            camera_serial,
+            camera_hardware_id,
+            camera_port_id,
         }
     }
 }

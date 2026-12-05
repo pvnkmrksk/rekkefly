@@ -2,30 +2,53 @@
 
 ![The Rekkefly window tracking the Bogong moth, with the debug traces open](../images/main-window.png)
 
-The preview shows the camera image, draggable markers and live angle readouts.
-The title shows the rig's label, source and ZMQ port. The footer shows capture
-speed, output and recording status. Hover over a warning to read its details.
+The preview shows the camera image, draggable markers with dark contrast halos,
+`L` and `R` wing-hinge tags, and live angle readouts in **degrees** (with an
+optional radians readout in **Settings → View & appearance**). The toolbar
+displays the rig's instance pill (for example `VR1`), a `MATREX` badge when
+connected to a local experiment control mailbox, and a live `REC MM:SS` timer
+and trial tag while recording. The footer shows capture speed, ZMQ subscriber
+count (`ZMQ :9871 (N sub)`), recording progress, and concise inline status or
+fallback reasons.
 
-## Toolbar
+## Toolbar and context menu
 
 | Control | What it does |
 | --- | --- |
 | **Start / Stop** | Starts or stops acquisition |
-| **Record** | Starts and stops video recording ([formats](recording.md)) |
-| **Save** | Saves this rig's configuration |
-| **Settings** | Opens tracking, camera, output and recording controls |
-| **Diagnostics** | Shows the angle traces and the selected region's angular profile |
-| **New window** | Opens another Rekkefly window for the next rig, with its own camera and ports |
+| **Pause / Resume** (`Space`) | Pauses or resumes acquisition |
+| **Step** (`.`) | Advances exactly one frame while paused |
+| **Record / Stop REC** | Starts and stops video recording ([formats](recording.md)) |
+| **Save** (`Cmd/Ctrl+S`) | Saves this rig's configuration (`Save •` when unsaved edits exist) |
+| **Settings** (`Escape` closes) | Opens tracking, camera, output, recording, and view controls |
+| **Diagnostics** (`D`) | Shows the angle traces and the selected region's angular profile |
+| **New window** (`Cmd/Ctrl+N`) | Opens another Rekkefly window for the next rig, diagonally cascaded on screen |
 
-The toolbar wraps in narrow windows. **Settings** sits beside the preview in a
-wide window and uses the workspace in a compact window. Click **Settings**
-again to return to the preview and any open diagnostics.
+Right-clicking anywhere on the camera preview opens a context menu with the same
+primary controls, **Undo / Redo**, **Save background**, and overlay toggles. On
+dense multi-rig grid tiles (down to `96×96` logical points), secondary toolbar
+buttons collapse into **More**, and below `860 px` window width **Settings**
+opens as a draggable floating inspector card over the edge of the canvas so the
+live insect and markers stay visible while tuning sliders.
 
-## Editing markers
+## Editing markers, 4× precision loupe and shortcuts
 
-Drag the dots; see [Placing the markers](../getting-started/markers.md). The
-wings mirror each other until **Asymmetric wings** is on. Edits apply to the very
-next frame.
+Drag the dots; see [Placing the markers](../getting-started/markers.md). Body
+anchors (`Head`, `Tail`, `Body`) remain visible even when sectors are unchecked.
+Dragging a wing handle automatically selects that wing in **Settings** and the
+**Angular profile** plot. While dragging a `Hinge`, `Head` or `Tail` handle (or
+holding `Shift` over the canvas), a **4× nearest-pixel precision magnifier
+loupe** appears in the opposite corner with a subpixel crosshair.
+
+| Shortcut | Action |
+| --- | --- |
+| `Cmd/Ctrl+Z` / `Cmd/Ctrl+Shift+Z` | 32-step Undo / Redo for marker and configuration edits |
+| `Cmd/Ctrl+S` | Save configuration |
+| `Space` / `.` | Pause or resume / step 1 frame |
+| `O` / `D` | Show or hide overlays / toggle Diagnostics |
+| `1`–`4` | Select Left, Right, Head or Abdomen sector |
+| `Arrow` / `Shift+Arrow` | Nudge the hovered or last-selected handle by `1.0 px` / `0.1 px` |
+| `Escape` | Cancel an active drag or close Settings |
 
 ## Settings
 
@@ -39,8 +62,9 @@ insect against a dark background, enable **Bright insect on dark background**.
 | Section | Contents |
 | --- | --- |
 | **Detector and markers** | Select **Left**, **Right**, **Head** or **Abdomen** to edit its detector, edge, threshold and geometry and see the live edge strength |
+| **View & appearance** | Dark / Light / System theme, overlay visibility, optional radians readout, and pinned 4× precision loupe (saved in `.rekkefly/<stem>.view.json` without dirtying `.toml` configs) |
 | **Background** | **Save BG**, **Load saved background**, subtraction and difference preview. Capture an empty scene for the reference image |
-| **Camera / input** | The source: a camera (with a list of cameras), a video file, a network stream or the simulated fly. **Back to saved source** and **Save as this config's source** for a video opened for one run |
+| **Camera / input** | Auto-enumerated cameras formatted serial-first (`M01 · /dev/video0 · OV9281`), flagging duplicate factory serials and greying out cameras open in sibling windows; plus optional exact USB serial, video file, network stream or simulated fly |
 | **Instance / output** | The instance label, the ZMQ publisher and its bind address, the UDP output's sending and receiving addresses, and the JSONL file |
 | **Video / saved state** | **Automatically save configuration**, the recording folder, format, MJPEG quality, write queue and file size |
 | **Sampling** | Angular bins, radial samples and the preview frame rate |
@@ -66,9 +90,9 @@ Click **Diagnostics**, or start with `--show plots`, to see two plots below the 
 
 Edits are written 300 ms after you stop dragging, and when you close the window.
 Writes are atomic (a new file replaces the old one in a single step), so a crash
-cannot leave a half-written config, and the file's comments are kept. Turn
-**Automatically save configuration** off to experiment without saving; edits then
-last until the window closes.
+cannot leave a half-written config, and the file's comments are kept. Turn **Automatically save configuration** off to experiment without saving; if
+unsaved edits exist when you close the window, a confirmation modal offers
+**Save & close**, **Discard & close**, or **Cancel**.
 
 Only one window may use a config file at a time. A second window started without
 `--config` takes the next rig's config instead (`camera-b.toml`, then
@@ -80,7 +104,7 @@ Problems that stop tracking are shown in the window instead of closing it:
 
 | Banner | Meaning |
 | --- | --- |
-| Amber: the example is playing | No camera could be opened; the banner says why. Click **Retry camera** |
+| Amber: the example is playing | No camera could be opened; the banner shows the concise reason inline, and **Outputs paused (sample)** suppresses ZMQ, UDP and JSONL so fake wingbeats are never sent to MATREX VR. Click **Retry camera** to reconnect and re-enable outputs |
 | **Outputs off: Bind output port …** | Another program or rig uses that port. Tracking continues in the window; choose another port in **Instance / output** |
 | **Recording stopped** | The disk could not keep up, or is full. Tracking continues |
 

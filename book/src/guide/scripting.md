@@ -7,9 +7,11 @@ machine-readable output, so experiments can be scripted end to end.
 
 | Command | Prints |
 | --- | --- |
-| `rekkefly --list-cameras --json` | `{"cameras": [...]}`: each camera's `position` (the number to use as `device`), `name`, `id` (device path or system ID) and `backend_index` |
+| `rekkefly --list-cameras --json` | `{"cameras": [...], "devices": [...]}`: display strings plus structured objects with `position`, `name`, `id`, `serial`, `hardware_id`, `port_id`, `hardware_id_ambiguous`, `preferred_selector` and `backend_index` |
+| `rekkefly --rigs rigs.toml --dry-run --json` | Validated multi-rig launch plan, camera bindings, ports, and `[layout]` tile geometry |
 | `rekkefly track VIDEO --json` | The summary of a whole video (below) |
-| `rekkefly --config rig.toml --headless --frames N --json` | Frames, rate, source, recording and output drop counts |
+| `rekkefly clip IN OUT --json` | Output frame count, dimensions, frame rate and byte size |
+| `rekkefly --config rig.toml --headless --frames N --json` | Frames, `frames_skipped`, rate, `source`, `source_kind`, `session_id`, `camera_serial`, `camera_hardware_id`, `camera_port_id`, recording, `zmq_subscribers` and drop counts |
 | `rekkefly --benchmark --json` | Tracking time per frame for a config |
 
 `rekkefly track samples/bogong-moth.avi --frames 300 --json`:
