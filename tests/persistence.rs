@@ -1,7 +1,8 @@
 use rekkefly::{
-    config::Config,
+    config::{Config, Overrides, SourceConfig},
     geometry::{self, Handle},
     persistence::Autosaver,
+    tiling::{GridSlot, GridSpec},
 };
 #[test]
 fn autosave_flushes_last_marker_state_on_close_and_preserves_background_path() {
@@ -59,4 +60,77 @@ fn immediate_save_serializes_with_pending_drag_writes() {
     assert_eq!(Config::load(&path).unwrap(), c);
     drop(saver);
     assert_eq!(Config::load(&path).unwrap(), c);
+}
+
+#[test]
+fn config_save_preserves_comments_across_camera_serial_updates_and_default_omits_serial() {
+    let default_toml = toml::to_string_pretty(&Config::default()).unwrap();
+    assert!(
+        !default_toml.contains("serial ="),
+        "Config::default() must omit None serial: {default_toml}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("camera.toml");
+    let commented = std::fs::read_to_string("configs/camera-a.toml").unwrap();
+    std::fs::write(&path, &commented).unwrap();
+
+    let mut c = Config::load(&path).unwrap();
+    c.source = SourceConfig::Camera {
+        device: "auto".into(),
+        serial: Some("00481923".into()),
+        width: 640,
+        height: 480,
+        fps: 30,
+    };
+    c.save(&path).unwrap();
+    let with_serial = std::fs::read_to_string(&path).unwrap();
+    assert!(with_serial.contains("# Name shown in the window title"));
+    assert!(with_serial.contains("serial = \"00481923\""));
+    assert_eq!(Config::load(&path).unwrap(), c);
+
+    // Clearing serial removes the key while preserving comments.
+    if let SourceConfig::Camera { serial, .. } = &mut c.source {
+        *serial = None;
+    }
+    c.save(&path).unwrap();
+    let cleared = std::fs::read_to_string(&path).unwrap();
+    assert!(cleared.contains("# Name shown in the window title"));
+    assert!(!cleared.contains("serial = \"00481923\""));
+    assert_eq!(Config::load(&path).unwrap(), c);
+}
+
+#[test]
+fn run_only_serial_and_window_grid_overrides_never_leak_into_saved_config() {
+    let saved = Config::demo();
+    let overrides = Overrides {
+        serial: Some("M09".into()),
+        window_size: Some([480.0, 360.0]),
+        window_position: Some([-1920.0, 24.0]),
+        monitor: Some(1),
+        grid_spec: Some(GridSpec::Fixed {
+            columns: 4,
+            rows: 4,
+        }),
+        grid_slot: Some(GridSlot { slot: 5, total: 16 }),
+        grid_gap: Some(6.0),
+        control_bind: Some("127.0.0.1:17890".parse().unwrap()),
+        ..Default::default()
+    };
+    let mut running = overrides.apply(&saved);
+    assert!(
+        matches!(
+            &running.source,
+            SourceConfig::Camera {
+                serial: Some(s),
+                ..
+            } if s == "M09"
+        ),
+        "serial override must switch running source to matching camera: {:?}",
+        running.source
+    );
+    running.head.x = 340.0;
+    let persisted = overrides.persistable(&running, &saved);
+    assert_eq!(persisted.head.x, 340.0);
+    assert_eq!(persisted.source, saved.source);
 }

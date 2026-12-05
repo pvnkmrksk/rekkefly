@@ -21,5 +21,6 @@ pub mod recording;
 pub mod rigs;
 pub mod source;
 pub mod synth;
+pub mod tiling;
 pub mod tracker;
 pub mod zmq_output;
