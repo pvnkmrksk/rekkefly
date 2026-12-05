@@ -1,29 +1,50 @@
 # Rig manifest: start every rig with ONE command, each in its own window
 # (or headless) with its own camera, ports, background and recordings.
 #
-#   rekkefly --rigs rigs.toml                    one window per rig
+#   rekkefly --rigs rigs.toml                    one tiled window per rig
+#   rekkefly --rigs rigs.toml --dry-run          verify ports, cameras and grid tiles
 #   rekkefly --rigs rigs.toml --headless --record
 #   rekkefly --rigs rigs.toml --demo             check the set without cameras
 #
+# Optional [layout] section arranges GUI windows automatically across a display:
+#   mode       "grid" (default, nearest-square tiles), "cascade" or "free"
+#   columns    fixed grid columns (1–16); omitted = ceil(sqrt(N))
+#   rows       fixed grid rows (1–16); omitted = ceil(N / columns)
+#   monitor    target display index (0 = primary)
+#   gap        spacing between tiles in logical points (default 6)
+#
 # Each [[rigs]] entry may set:
 #   label      name in the window title, logs and recording folders
+#              (labels VR1..VR16 default to ZMQ 9871..9886, UDP 5501..5516)
 #   config     the rig's own settings file (markers, detector, background);
 #              default "<label>.toml" beside this manifest, created if missing
-#   device     camera: "auto", a number from `rekkefly --list-cameras`, a device
-#              path (/dev/v4l/by-id/...) or part of the camera name
+#   serial     exact USB camera hardware serial from `rekkefly --list-cameras`
+#              (recommended: survives USB port swaps and identical models)
+#   device     camera fallback: "auto", a number from `rekkefly --list-cameras`,
+#              a hardware/port ID (usb:..., usb-port:...), path or unique name
 #   video      track a video file instead of a camera (relative to this file)
+#   slot       explicit 0-based grid tile slot (0..N-1); sequential if omitted
 #   zmq_port   Kinefly-format ZMQ publisher port
 #   udp_port   local port that sends full UDP measurements
 #   udp_target where to send them, "IP:port"
 #   record     start recording when the rig starts
 #   enabled    false skips the rig
 # Values given here apply to the run; anything left out comes from the rig's config.
-# Rekkefly refuses to start if two rigs would share a camera, port, label or file.
+# Rekkefly refuses to start if two rigs would share a physical camera, port, slot, label or file.
+
+[layout]
+mode = "grid"
+gap = 6.0
+# columns = 2
+# rows = 1
+# monitor = 0
 
 [[rigs]]
 label = "rig-a"
 config = "camera-a.toml"
 device = "0"
+# serial = "SN0001"
+slot = 0
 zmq_port = 9871
 udp_port = 5501
 udp_target = "127.0.0.1:5601"
@@ -33,6 +54,8 @@ record = false
 label = "rig-b"
 config = "camera-b.toml"
 device = "1"
+# serial = "SN0002"
+slot = 1
 zmq_port = 9872
 udp_port = 5502
 udp_target = "127.0.0.1:5602"
@@ -41,7 +64,8 @@ record = false
 # A third rig: uncomment, and Rekkefly creates rig-c.toml on first launch.
 # [[rigs]]
 # label = "rig-c"
-# device = "2"
+# serial = "SN0003"
+# slot = 2
 # zmq_port = 9873
 # udp_port = 5503
 # udp_target = "127.0.0.1:5603"

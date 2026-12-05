@@ -26,6 +26,10 @@ impl Point {
     }
 }
 
+fn default_camera_device() -> String {
+    "auto".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceConfig {
@@ -36,7 +40,10 @@ pub enum SourceConfig {
         beat_hz: f32,
     },
     Camera {
+        #[serde(default = "default_camera_device")]
         device: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        serial: Option<String>,
         width: u32,
         height: u32,
         fps: u32,
@@ -234,6 +241,7 @@ impl Default for Config {
             instance: "rig-a".into(),
             source: SourceConfig::Camera {
                 device: "auto".into(),
+                serial: None,
                 width: 640,
                 height: 480,
                 fps: 30,
@@ -397,8 +405,18 @@ impl Config {
             );
         }
         match &self.source {
-            SourceConfig::Camera { device, .. } => {
-                ensure!(!device.is_empty(), "Camera device is empty")
+            SourceConfig::Camera { device, serial, .. } => {
+                let has_serial = serial.as_deref().is_some_and(|s| !s.trim().is_empty());
+                ensure!(
+                    !device.trim().is_empty() || has_serial,
+                    "Camera device is empty"
+                );
+                if let Some(serial) = serial {
+                    ensure!(
+                        crate::camera::validate_serial(serial),
+                        "Camera serial must be 1–256 trimmed characters without '#' or control characters"
+                    );
+                }
             }
             SourceConfig::Video { path, .. } => ensure!(!path.is_empty(), "Video path is empty"),
             SourceConfig::Network { url, .. } => ensure!(!url.is_empty(), "Network URL is empty"),
@@ -532,12 +550,28 @@ pub struct Overrides {
     /// Window title, instance name and recording prefix.
     pub label: Option<String>,
     pub source: Option<SourceConfig>,
+    /// Exact USB hardware serial number for this run (`--serial` or `[[rigs]].serial`).
+    pub serial: Option<String>,
     pub zmq_port: Option<u16>,
     pub udp_port: Option<u16>,
     pub udp_target: Option<String>,
     pub record: bool,
     /// Why the source was replaced, shown in the GUI.
     pub note: Option<String>,
+    /// Logical inner viewport `[width, height]` override (`--window-size`).
+    pub window_size: Option<[f32; 2]>,
+    /// Logical outer window `[x, y]` position override (`--window-position`).
+    pub window_position: Option<[f32; 2]>,
+    /// Target monitor index (`--monitor` or `[layout].monitor`).
+    pub monitor: Option<usize>,
+    /// Multi-window grid specification (`--grid` or `[layout]`).
+    pub grid_spec: Option<crate::tiling::GridSpec>,
+    /// Assigned cell (`slot/total`) within `grid_spec` (`--grid-slot`).
+    pub grid_slot: Option<crate::tiling::GridSlot>,
+    /// Inter-tile gap in logical points when tiling (`[layout].gap`).
+    pub grid_gap: Option<f32>,
+    /// Explicit HTTP MCP control bind address (`--control-bind IP:PORT`).
+    pub control_bind: Option<std::net::SocketAddr>,
 }
 fn replace_port(address: &str, port: u16) -> String {
     match address.rsplit_once(':') {
@@ -556,6 +590,19 @@ impl Overrides {
         }
         if let Some(source) = &self.source {
             c.source = source.clone();
+        }
+        if let Some(serial) = &self.serial {
+            match &mut c.source {
+                SourceConfig::Camera {
+                    serial: target_serial,
+                    ..
+                } => {
+                    *target_serial = Some(serial.clone());
+                }
+                _ => {
+                    c.source = camera_source_with_serial(&c, "auto", Some(serial.clone()));
+                }
+            }
         }
         if let Some(port) = self.zmq_port {
             c.output.zmq_enabled = true;
@@ -581,7 +628,7 @@ impl Overrides {
         if self.label.is_some() {
             c.instance = saved.instance.clone();
         }
-        if self.source.is_some() {
+        if self.source.is_some() || self.serial.is_some() {
             c.source = saved.source.clone();
         }
         if self.zmq_port.is_some() {
@@ -601,10 +648,19 @@ impl Overrides {
 }
 /// A camera source keeping the config's size and rate where possible.
 pub fn camera_source(config: &Config, device: &str) -> SourceConfig {
+    camera_source_with_serial(config, device, None)
+}
+/// A camera source with an optional USB hardware serial keeping the config's size and rate.
+pub fn camera_source_with_serial(
+    config: &Config,
+    device: &str,
+    serial: Option<String>,
+) -> SourceConfig {
     // Markers are in this config's pixel coordinates: keep its image size.
     let (width, height, fps) = config.source.dimensions();
     SourceConfig::Camera {
         device: device.to_owned(),
+        serial,
         width,
         height,
         fps,
@@ -612,7 +668,7 @@ pub fn camera_source(config: &Config, device: &str) -> SourceConfig {
 }
 /// Update `old` to hold exactly `new`'s values, keeping comments, key order
 /// and formatting wherever a key survives.
-fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table) {
+pub(crate) fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table) {
     let stale: Vec<String> = old
         .iter()
         .map(|(key, _)| key.to_owned())
@@ -624,6 +680,9 @@ fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table) {
     for (key, item) in new.iter() {
         match (old.get_mut(key), item) {
             (Some(toml_edit::Item::Table(o)), toml_edit::Item::Table(n)) => merge_table(o, n),
+            (Some(toml_edit::Item::ArrayOfTables(o)), toml_edit::Item::ArrayOfTables(n)) => {
+                merge_array_of_tables(o, n);
+            }
             (Some(toml_edit::Item::Value(o)), toml_edit::Item::Value(n)) => {
                 let decor = o.decor().clone();
                 *o = n.clone();
@@ -633,6 +692,18 @@ fn merge_table(old: &mut toml_edit::Table, new: &toml_edit::Table) {
             (None, _) => {
                 old.insert(key, item.clone());
             }
+        }
+    }
+}
+fn merge_array_of_tables(old: &mut toml_edit::ArrayOfTables, new: &toml_edit::ArrayOfTables) {
+    while old.len() > new.len() {
+        old.remove(old.len() - 1);
+    }
+    for index in 0..new.len() {
+        if let (Some(old_table), Some(new_table)) = (old.get_mut(index), new.get(index)) {
+            merge_table(old_table, new_table);
+        } else if let Some(new_table) = new.get(index) {
+            old.push(new_table.clone());
         }
     }
 }

@@ -52,11 +52,13 @@ pub fn open(config: &Config, path: &Path, child: ChildControl) -> Result<Opened>
         }),
         SourceConfig::Camera {
             device,
+            serial,
             width,
             height,
             fps,
         } => {
-            let (source, description) = crate::camera::open(device, *width, *height, *fps)?;
+            let (source, description) =
+                crate::camera::open_with_serial(device, serial.as_deref(), *width, *height, *fps)?;
             Ok(Opened {
                 source,
                 description,

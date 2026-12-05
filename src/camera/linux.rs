@@ -108,9 +108,14 @@ impl Capture {
     ) -> Result<(Self, CameraFormat)> {
         let device = Device::with_path(&entry.id).context("Open V4L2 camera")?;
         let verify = || -> Result<()> {
-            let (hardware, port) = linux_identity(entry.backend_index).unwrap_or_default();
+            let current = linux_identity(entry.backend_index).unwrap_or_default();
             ensure!(
-                (hardware, port) == (entry.hardware_id.clone(), entry.port_id.clone()),
+                (current.serial, current.hardware_id, current.port_id)
+                    == (
+                        entry.serial.clone(),
+                        entry.hardware_id.clone(),
+                        entry.port_id.clone()
+                    ),
                 "Camera identity changed during open"
             );
             Ok(())

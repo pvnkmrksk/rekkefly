@@ -2,9 +2,13 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use rekkefly::{
     avi::VideoFormat,
-    config::{Config, Overrides, SourceConfig, camera_source},
+    config::{Config, Overrides, SourceConfig, camera_source_with_serial},
     engine::{Engine, StartOptions},
     lock::ConfigLock,
+    tiling::{
+        DEFAULT_GAP, GridSlot, GridSpec, default_decorations, default_work_area,
+        parse_window_position, parse_window_size, plan_slot,
+    },
 };
 use std::{
     path::{Path, PathBuf},
@@ -35,18 +39,21 @@ use std::{
 )]
 struct Args {
     /// A video file to track (AVI natively; other formats need FFmpeg).
-    #[arg(value_name = "VIDEO", conflicts_with_all = ["rigs", "device"])]
+    #[arg(value_name = "VIDEO", conflicts_with_all = ["rigs", "device", "serial"])]
     input: Option<PathBuf>,
     /// This instance's configuration (TOML). Edits in the GUI are saved here.
     #[arg(short, long, conflicts_with = "rigs")]
     config: Option<PathBuf>,
     /// Launch every enabled rig in this manifest, each as its own process.
-    #[arg(long, num_args = 0..=1, default_missing_value = "auto", conflicts_with_all = ["init", "benchmark", "screenshot", "list_cameras", "video", "device", "label"])]
+    #[arg(long, num_args = 0..=1, default_missing_value = "auto", conflicts_with_all = ["init", "benchmark", "screenshot", "list_cameras", "video", "device", "serial", "label", "grid_slot", "control_bind"])]
     rigs: Option<PathBuf>,
     /// Use this camera for this run: auto, a number from --list-cameras, a
     /// hardware ID, device path or part of the camera name. Not saved to the config.
     #[arg(long, conflicts_with = "video")]
     device: Option<String>,
+    /// Use the camera with this exact USB hardware serial for this run. Not saved to the config.
+    #[arg(long, value_name = "SERIAL", conflicts_with_all = ["video", "demo"])]
+    serial: Option<String>,
     /// Track this video file for this run (same as the VIDEO argument).
     #[arg(long, value_name = "FILE")]
     video: Option<PathBuf>,
@@ -83,6 +90,27 @@ struct Args {
     /// Independent of supervision: closing the launcher does not stop this app.
     #[arg(long)]
     no_camera_fallback: bool,
+    /// Arrange GUI window(s) on a grid: auto (default when bare), off, or COLSxROWS (e.g. 2x2, 4x4).
+    #[arg(long, value_name = "CxR|auto|off", num_args = 0..=1, default_missing_value = "auto", value_parser = GridSpec::parse)]
+    grid: Option<GridSpec>,
+    /// Zero-based grid slot and total slots for this window (e.g. 0/4).
+    #[arg(long, value_name = "SLOT/TOTAL", value_parser = GridSlot::parse)]
+    grid_slot: Option<GridSlot>,
+    /// Logical inner window size in points for this run (e.g. 640x480).
+    #[arg(long, value_name = "WxH", value_parser = parse_window_size)]
+    window_size: Option<[f32; 2]>,
+    /// Logical outer window top-left position in points (e.g. 0,24 or -1920,0).
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true, value_parser = parse_window_position)]
+    window_position: Option<[f32; 2]>,
+    /// Target display index for this window or rig set (0 = primary).
+    #[arg(long, value_name = "INDEX")]
+    monitor: Option<usize>,
+    /// Bind the live HTTP MCP control server to this IP:port for this run.
+    #[arg(long, value_name = "IP:PORT")]
+    control_bind: Option<std::net::SocketAddr>,
+    /// Validate configuration or rig manifest and print the resolved launch plan without starting capture.
+    #[arg(long)]
+    dry_run: bool,
     /// Create a sample configuration at --config and exit (never overwrites).
     #[arg(long)]
     init: bool,
@@ -101,7 +129,7 @@ struct Args {
     /// Benchmark processing of a fixed synthetic frame; does not acquire a camera.
     #[arg(long)]
     benchmark: bool,
-    /// Print machine-readable JSON (with --list-cameras, --benchmark, --headless).
+    /// Print machine-readable JSON (with --list-cameras, --benchmark, --headless, --rigs --dry-run).
     #[arg(long)]
     json: bool,
     /// Capture the GUI to a PNG after two seconds, then exit.
@@ -140,6 +168,9 @@ enum Tool {
         /// Keep every Nth frame.
         #[arg(long, default_value_t = 1)]
         every: u32,
+        /// Print the clip summary as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Track a whole video as fast as possible and summarise the wing angles.
     ///
@@ -225,6 +256,19 @@ fn run() -> Result<()> {
         args.frames.is_none_or(|n| n > 0),
         "--frames must be greater than zero"
     );
+    if let Some(serial) = &args.serial {
+        ensure!(
+            rekkefly::camera::validate_serial(serial),
+            "--serial must be 1–256 trimmed characters without '#' or control characters"
+        );
+    }
+    if let (Some(GridSpec::Fixed { columns, rows }), Some(slot)) = (args.grid, args.grid_slot) {
+        ensure!(
+            columns * rows >= slot.total,
+            "--grid {columns}x{rows} has {} cells, fewer than --grid-slot {slot}",
+            columns * rows
+        );
+    }
     match args.command {
         Some(Tool::Clip {
             ref input,
@@ -234,6 +278,7 @@ fn run() -> Result<()> {
             format,
             quality,
             every,
+            json,
         }) => {
             ensure!((1..=100).contains(&quality), "--quality must be 1–100");
             let summary = rekkefly::clip::clip(
@@ -247,6 +292,21 @@ fn run() -> Result<()> {
                     every,
                 },
             )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "input": input,
+                        "output": output,
+                        "frames": summary.frames,
+                        "width": summary.width,
+                        "height": summary.height,
+                        "fps": summary.fps,
+                        "bytes": summary.bytes,
+                    }))?
+                );
+                return Ok(());
+            }
             println!(
                 "Wrote {} frames ({}×{} @ {:.2} fps, {:.1} MB) to {}",
                 summary.frames,
@@ -403,6 +463,12 @@ fn run() -> Result<()> {
                 record: args.record,
                 demo: args.demo,
                 frames: args.frames,
+                dry_run: args.dry_run,
+                json: args.json,
+                grid: args.grid,
+                window_size: args.window_size,
+                window_position: args.window_position,
+                monitor: args.monitor,
             },
         );
     }
@@ -423,17 +489,17 @@ fn run() -> Result<()> {
     // One running instance per config. Without --config, a second window
     // takes the next free rig config instead of the same camera and ports.
     let (config_path, lock) = if let Some(path) = args.config.clone() {
-        let lock = (!args.benchmark)
+        let lock = (!args.benchmark && !args.dry_run)
             .then(|| ConfigLock::acquire(&path))
             .transpose()?;
         (path, lock)
-    } else if args.benchmark {
+    } else if args.benchmark || args.dry_run {
         (default_config()?, None)
     } else {
         let (path, lock) = rekkefly::installation::free_config(&default_config()?)?;
         (path, Some(lock))
     };
-    let saved = if args.config.is_none() && !config_path.exists() {
+    let saved = if !config_path.exists() && (args.config.is_none() || args.dry_run) {
         Config::default()
     } else {
         Config::load(&config_path).with_context(|| format!("Config {}", config_path.display()))?
@@ -443,16 +509,26 @@ fn run() -> Result<()> {
     } else {
         std::env::current_dir()?.join(config_path)
     };
+    let effective_grid = args.grid.or_else(|| args.grid_slot.map(|_| GridSpec::Auto));
     let mut overrides = Overrides {
         label: args.label.clone(),
+        serial: args.serial.clone(),
         zmq_port: args.zmq_port,
         udp_port: args.udp_port,
         udp_target: args.udp_target.clone(),
         record: args.record,
+        window_size: args.window_size,
+        window_position: args.window_position,
+        monitor: args.monitor,
+        grid_spec: effective_grid,
+        grid_slot: args.grid_slot,
+        grid_gap: effective_grid.map(|_| DEFAULT_GAP),
+        control_bind: args.control_bind,
         ..Default::default()
     };
-    if let Some(device) = &args.device {
-        overrides.source = Some(camera_source(&saved, device));
+    if args.device.is_some() || args.serial.is_some() {
+        let dev = args.device.as_deref().unwrap_or("auto");
+        overrides.source = Some(camera_source_with_serial(&saved, dev, args.serial.clone()));
     }
     if let Some(video) = args.video.as_ref().or(args.input.as_ref()) {
         let video = video
@@ -483,6 +559,55 @@ fn run() -> Result<()> {
     }
     let config = overrides.apply(&saved);
     config.validate()?;
+    if args.dry_run {
+        drop(lock);
+        let os = std::env::consts::OS;
+        let work_area = default_work_area([1920.0, 1080.0], os);
+        let decorations = default_decorations(os);
+        let tile = match (overrides.grid_spec, overrides.grid_slot) {
+            (Some(spec), Some(slot)) if !args.headless && spec != GridSpec::Off => {
+                plan_slot(work_area, spec, slot, decorations, DEFAULT_GAP)
+            }
+            (Some(spec), None) if !args.headless && spec != GridSpec::Off => plan_slot(
+                work_area,
+                spec,
+                GridSlot { slot: 0, total: 1 },
+                decorations,
+                DEFAULT_GAP,
+            ),
+            _ => None,
+        };
+        if args.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "instance": config.instance,
+                    "config": config_path,
+                    "headless": args.headless,
+                    "source": config.source,
+                    "output": config.output,
+                    "recording": config.recording.enabled,
+                    "window": {
+                        "grid": overrides.grid_spec.map(|g| g.to_string()),
+                        "grid_slot": overrides.grid_slot.map(|s| s.to_string()),
+                        "window_size": overrides.window_size,
+                        "window_position": overrides.window_position,
+                        "monitor": overrides.monitor,
+                        "control_bind": overrides.control_bind,
+                        "tile": tile,
+                    },
+                }))?
+            );
+        } else {
+            println!(
+                "Dry run: {} [{}] ({})",
+                config.instance,
+                config_path.display(),
+                config.source.label()
+            );
+        }
+        return Ok(());
+    }
     if args.benchmark {
         let b = rekkefly::analyze::benchmark(&config, args.frames.unwrap_or(2000))?;
         if args.json {
@@ -671,6 +796,56 @@ mod tests {
         assert!(Args::try_parse_from(["rekkefly", "--device", "1", "--video", "a.avi"]).is_err());
         let a = Args::try_parse_from(["rekkefly", "--rigs"]).unwrap();
         assert_eq!(a.rigs, Some(PathBuf::from("auto")));
+
+        let a = Args::try_parse_from([
+            "rekkefly",
+            "--serial",
+            "00481923",
+            "--grid",
+            "2x2",
+            "--grid-slot",
+            "1/4",
+            "--window-size",
+            "480x360",
+            "--window-position",
+            "-1920,0",
+            "--monitor",
+            "1",
+            "--control-bind",
+            "127.0.0.1:17880",
+            "--dry-run",
+        ])
+        .unwrap();
+        assert_eq!(a.serial.as_deref(), Some("00481923"));
+        assert_eq!(
+            a.grid,
+            Some(GridSpec::Fixed {
+                columns: 2,
+                rows: 2
+            })
+        );
+        assert_eq!(a.grid_slot, Some(GridSlot { slot: 1, total: 4 }));
+        assert_eq!(a.window_size, Some([480.0, 360.0]));
+        assert_eq!(a.window_position, Some([-1920.0, 0.0]));
+        assert_eq!(a.monitor, Some(1));
+        assert_eq!(a.control_bind, Some("127.0.0.1:17880".parse().unwrap()));
+        assert!(a.dry_run);
+
+        let a = Args::try_parse_from([
+            "rekkefly",
+            "--rigs",
+            "rigs.toml",
+            "--grid",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(a.grid, Some(GridSpec::Auto));
+        assert!(a.dry_run);
+        assert!(a.json);
+
+        let a = Args::try_parse_from(["rekkefly", "clip", "in.avi", "out.avi", "--json"]).unwrap();
+        assert!(matches!(a.command, Some(Tool::Clip { json: true, .. })));
     }
     #[test]
     fn isolated_mac_bundle_creates_a_writable_camera_config() {
